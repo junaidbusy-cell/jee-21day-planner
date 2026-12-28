@@ -14,6 +14,16 @@
 
   const PYQ_SUBJECT_MAP = Object.fromEntries(PYQ_SUBJECTS.map((s) => [s.key, s]));
 
+  const TIMER_LS_KEY = 'jee_21day_mock_timer_v1';
+  const ACCOUNT_LS_KEY = 'jee_21day_account_v1';
+  const DEFAULT_START_DATE = '2026-12-31';
+  const TIMER_DURATION_MS = 3 * 60 * 60 * 1000; // 180:00 (JEE Main CBT)
+  const GRADER_SUBJ_META = [
+    { key: 'physics', label: 'Physics', short: 'P', cls: 'phy', offset: 0 },
+    { key: 'chemistry', label: 'Chemistry', short: 'C', cls: 'chem', offset: 25 },
+    { key: 'maths', label: 'Maths', short: 'M', cls: 'math', offset: 50 },
+  ];
+
   const VISUAL_TAG_RE = /\*?\[\s*(?:Diagram|Structure|Graph|Figure|Image|Chart|Circuit|Scheme|Reaction|Plot|Table)[^\]]*?see\s+PDF\s+p\.\s*\d+[^\]]*\]\*?/gi;
   const VISUAL_ONLY_LINE_RE = /^\s*\*?\[\s*(?:Diagram|Structure|Graph|Figure|Image|Chart|Circuit|Scheme|Reaction|Plot|Table)[^\]]*?see\s+PDF\s+p\.\s*\d+[^\]]*\]\*?\s*$/i;
 
@@ -27,7 +37,26 @@
     engine: 'IndexedDB',
     cloudStatus: 'local', // local | syncing | synced | offline | error
     lastSyncedAt: null,
+    account: null, // { username, syncCode, createdAt, mode: 'account' | 'code' }
+    authMode: 'login', // 'login' | 'create' | 'code'
+    authBusy: false,
+    pendingSyncOps: 0,
     deferredInstall: null,
+
+    // Mock Modal editor state
+    mockEntryMode: 'quick', // 'quick' | 'cwu' | 'key'
+    mockCwu: {
+      physics: { c: '', w: '', u: '' },
+      chemistry: { c: '', w: '', u: '' },
+      maths: { c: '', w: '', u: '' },
+    },
+    mockGraderSubj: 'physics',
+    mockKey: Array(75).fill(''),
+    mockResp: Array(75).fill(''),
+    mockExistingDetails: {},
+
+    // 3-Hr Mock Timer state
+    timer: { status: 'idle', endAtMs: null, remainingMs: TIMER_DURATION_MS },
 
     // PYQs state
     pyqLoaded: false,
@@ -52,6 +81,225 @@
   let pyqNumTimer = null;
   let pyqNumPending = null; // { id, value }
   let toastTimer = null;
+  let mockTimerInterval = null;
+  let questionsPrefetch = null;
+
+  /* ---------- PURE JEE GRADING & IST-SAFE DATE HELPERS ---------- */
+  function isBonusKey(val) {
+    return /^(BONUS|DROP)$/i.test(String(val ?? '').trim());
+  }
+
+  function normalizeNumString(raw) {
+    return String(raw ?? '')
+      .trim()
+      .replace(/\u2212/g, '-')
+      .replace(/,/g, '')
+      .replace(/\s+/g, '');
+  }
+
+  function parseStrictNumber(raw) {
+    const s = normalizeNumString(raw);
+    if (!s || !/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function normalizeMcqToken(raw) {
+    const s = String(raw ?? '').trim().toUpperCase();
+    if (!s) return '';
+    if (isBonusKey(s)) return s;
+    const m = s.match(/^\(?([1-4])\)?$/);
+    return m ? m[1] : s;
+  }
+
+  function numericMatches(userVal, ansVal, tolerance = 1e-3) {
+    const uStr = normalizeNumString(userVal);
+    const aStr = normalizeNumString(ansVal);
+    if (!uStr || !aStr) return false;
+    if (isBonusKey(aStr)) return true;
+    if (uStr.toLowerCase() === aStr.toLowerCase()) return true;
+    const uNum = parseStrictNumber(uStr);
+    const aNum = parseStrictNumber(aStr);
+    if (uNum !== null && aNum !== null) {
+      return Math.abs(uNum - aNum) <= tolerance;
+    }
+    return false;
+  }
+
+  function gradeAnswer(officialKey, response, type = 'mcq') {
+    const rawKey = String(officialKey ?? '').trim();
+    const rawResp = String(response ?? '').trim();
+    if (isBonusKey(rawKey)) {
+      return { status: 'bonus', marks: 4 };
+    }
+    if (!rawKey) {
+      return { status: rawResp ? 'nokey' : 'unattempted', marks: 0 };
+    }
+    if (!rawResp) {
+      return { status: 'unattempted', marks: 0 };
+    }
+    if (type === 'mcq') {
+      const k = normalizeMcqToken(rawKey);
+      const r = normalizeMcqToken(rawResp);
+      return k === r ? { status: 'correct', marks: 4 } : { status: 'wrong', marks: -1 };
+    }
+    return numericMatches(rawResp, rawKey, 1e-3)
+      ? { status: 'correct', marks: 4 }
+      : { status: 'wrong', marks: -1 };
+  }
+
+  function grade75Paper(keys75, resp75) {
+    const keys = Array.isArray(keys75) ? keys75 : [];
+    const resps = Array.isArray(resp75) ? resp75 : [];
+    const rows = [];
+    const summary = {
+      physics: { c: 0, w: 0, u: 0, bonus: 0, nokey: 0, neg: 0, score: 0, acc: null },
+      chemistry: { c: 0, w: 0, u: 0, bonus: 0, nokey: 0, neg: 0, score: 0, acc: null },
+      maths: { c: 0, w: 0, u: 0, bonus: 0, nokey: 0, neg: 0, score: 0, acc: null },
+      total: 0, c: 0, w: 0, u: 0, bonus: 0, nokey: 0, neg: 0, acc: null,
+    };
+
+    for (const meta of GRADER_SUBJ_META) {
+      const s = summary[meta.key];
+      for (let local = 0; local < 25; local++) {
+        const idx = meta.offset + local;
+        const type = local < 20 ? 'mcq' : 'numerical';
+        const k = String(keys[idx] ?? '').trim();
+        const r = String(resps[idx] ?? '').trim();
+        const g = gradeAnswer(k, r, type);
+        rows.push({ idx, qNum: idx + 1, localNum: local + 1, subject: meta.key, type, key: k, resp: r, ...g });
+        if (g.status === 'correct') s.c++;
+        else if (g.status === 'wrong') s.w++;
+        else if (g.status === 'bonus') s.bonus++;
+        else if (g.status === 'nokey') { s.nokey++; s.u++; }
+        else s.u++;
+      }
+      s.neg = s.w;
+      s.score = (s.c + s.bonus) * 4 - s.w;
+      const att = s.c + s.w;
+      s.acc = att > 0 ? Math.round((s.c / att) * 1000) / 10 : null;
+      summary.total += s.score;
+      summary.c += s.c;
+      summary.w += s.w;
+      summary.u += s.u;
+      summary.bonus += s.bonus;
+      summary.nokey += s.nokey;
+      summary.neg += s.neg;
+    }
+    const totAtt = summary.c + summary.w;
+    summary.acc = totAtt > 0 ? Math.round((summary.c / totAtt) * 1000) / 10 : null;
+    return { rows, summary };
+  }
+
+  function calcCwuSubject(entry) {
+    const cRaw = String(entry && entry.c !== undefined && entry.c !== null ? entry.c : '').trim();
+    const wRaw = String(entry && entry.w !== undefined && entry.w !== null ? entry.w : '').trim();
+    const uRaw = String(entry && entry.u !== undefined && entry.u !== null ? entry.u : '').trim();
+    const c = cRaw === '' ? 0 : Number(cRaw);
+    const w = wRaw === '' ? 0 : Number(wRaw);
+    const uExplicit = uRaw !== '';
+    let u = uExplicit ? Number(uRaw) : Math.max(0, 25 - (Number.isFinite(c) ? c : 0) - (Number.isFinite(w) ? w : 0));
+
+    let error = '';
+    let warning = '';
+    if (!Number.isInteger(c) || !Number.isInteger(w) || !Number.isInteger(u)) {
+      error = 'Use whole numbers only.';
+    } else if (c < 0 || w < 0 || u < 0) {
+      error = 'Counts cannot be negative.';
+    } else if (uExplicit && c + w + u > 25) {
+      error = `C+W+U = ${c + w + u} (exceeds 25 Qs).`;
+    } else if (!uExplicit && c + w > 25) {
+      error = `C+W = ${c + w} (exceeds 25 Qs).`;
+    } else if (uExplicit && c + w + u < 25) {
+      warning = `C+W+U = ${c + w + u} (< 25 Qs).`;
+    }
+
+    const safeC = Number.isFinite(c) ? Math.trunc(c) : 0;
+    const safeW = Number.isFinite(w) ? Math.trunc(w) : 0;
+    const safeU = Number.isFinite(u) ? Math.trunc(u) : 0;
+    const score = safeC * 4 - safeW;
+    const neg = safeW;
+    const att = safeC + safeW;
+    const acc = att > 0 ? Math.round((safeC / att) * 1000) / 10 : null;
+    return { c: safeC, w: safeW, u: safeU, uExplicit, neg, score, acc, error, warning };
+  }
+
+  function calcCwuPaper(cwuObj) {
+    const out = {
+      physics: calcCwuSubject(cwuObj && cwuObj.physics),
+      chemistry: calcCwuSubject(cwuObj && cwuObj.chemistry),
+      maths: calcCwuSubject(cwuObj && cwuObj.maths),
+      total: 0, c: 0, w: 0, u: 0, neg: 0, acc: null, warnings: [], hasError: false,
+    };
+    for (const meta of GRADER_SUBJ_META) {
+      const s = out[meta.key];
+      out.total += s.score;
+      out.c += s.c;
+      out.w += s.w;
+      out.u += s.u;
+      out.neg += s.neg;
+      if (s.error) {
+        out.hasError = true;
+        out.warnings.push(`${meta.label}: ${s.error}`);
+      } else if (s.warning) {
+        out.warnings.push(`${meta.label}: ${s.warning}`);
+      }
+    }
+    const totAtt = out.c + out.w;
+    out.acc = totAtt > 0 ? Math.round((out.c / totAtt) * 1000) / 10 : null;
+    return out;
+  }
+
+  function parseBulkTokens(rawText) {
+    const s = String(rawText ?? '').trim();
+    if (!s) return [];
+    return s.split(/[\s,;|\t]+/).filter(Boolean).map((tok) => {
+      const t = tok.trim();
+      const low = t.toLowerCase();
+      if (t === '-' || t === '—' || t === '_' || low === 'na' || low === 'n/a' || low === 'blank' || low === 'skip') {
+        return '';
+      }
+      if (isBonusKey(t)) return t.toUpperCase();
+      const m = t.match(/^\(?([1-4])\)?$/);
+      if (m) return m[1];
+      return normalizeNumString(t);
+    });
+  }
+
+  function parseLocalDate(isoDate) {
+    const m = String(isoDate || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) {
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return new Date(y, mo - 1, d);
+      }
+    }
+    return new Date(2026, 11, 31);
+  }
+
+  function getRawDayDiff(todayDate, startIsoDate) {
+    const start = parseLocalDate(startIsoDate);
+    const todayUtc = Date.UTC(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate());
+    const startUtc = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
+    return Math.floor((todayUtc - startUtc) / 86400000) + 1;
+  }
+
+  window.JeeGrading = {
+    isBonusKey,
+    normalizeNumString,
+    parseStrictNumber,
+    normalizeMcqToken,
+    numericMatches,
+    gradeAnswer,
+    grade75Paper,
+    calcCwuSubject,
+    calcCwuPaper,
+    parseBulkTokens,
+    parseLocalDate,
+    getRawDayDiff,
+  };
 
   const $ = (id) => document.getElementById(id);
 
@@ -68,11 +316,6 @@
     const clean = String(url || '').trim().replace(/^\.\//, '');
     if (!clean || /^([a-z]+:|\/\/)/i.test(clean) || clean.includes('..')) return '';
     return `./${clean}`;
-  }
-
-  function parseLocalDate(isoDate) {
-    const [y, m, d] = (isoDate || '2026-12-28').split('-').map(Number);
-    return new Date(y, (m || 1) - 1, d || 1);
   }
 
   function formatISODate(date) {
@@ -102,10 +345,7 @@
   }
 
   function getTodayDayNum() {
-    const today = new Date();
-    const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const start = parseLocalDate(state.settings.startDate);
-    const diff = Math.floor((todayMidnight - start) / 86400000) + 1;
+    const diff = getRawDayDiff(new Date(), state.settings.startDate);
     return Math.min(21, Math.max(1, diff));
   }
 
@@ -132,16 +372,21 @@
     return 'moderate';
   }
 
+  function isSubjectDone(item, target) {
+    const rawDone = Math.max(0, Number(item && item.done) || 0);
+    return rawDone >= target || (Boolean(item && item.checked) && rawDone === 0);
+  }
+
   function dayStats(dayObj) {
     const t = state.settings.targets;
     let doneQ = 0;
     let checkedCount = 0;
     for (const s of SUBJECTS) {
       const target = t[s.key];
-      const item = dayObj[s.key] || { done: 0, checked: false };
+      const item = (dayObj && dayObj[s.key]) || { done: 0, checked: false };
       const capped = Math.min(target, Math.max(0, Number(item.done) || 0));
       doneQ += capped;
-      if (item.checked || capped >= target) checkedCount++;
+      if (isSubjectDone(item, target)) checkedCount++;
     }
     const totalQ = dailyTotalTarget();
     const pct = totalQ > 0 ? Math.round((doneQ / totalQ) * 100) : 0;
@@ -165,10 +410,12 @@
   }
 
   function updateBadge(cls, text) {
-    const badge = $('saveBadge');
-    badge.classList.remove('saving', 'offline', 'synced');
+    const badge = $('saveStatusPill');
+    if (!badge) return;
+    badge.classList.remove('saving', 'offline', 'synced', 'error');
     if (cls) badge.classList.add(cls);
-    $('saveBadgeText').textContent = text;
+    const txt = $('saveBadgeText');
+    if (txt) txt.textContent = text;
   }
 
   function refreshCloudBadge() {
@@ -176,10 +423,265 @@
       updateBadge('', 'Local');
       return;
     }
-    if (state.cloudStatus === 'syncing') updateBadge('saving', 'Syncing');
-    else if (state.cloudStatus === 'synced') updateBadge('synced', 'Synced');
-    else if (state.cloudStatus === 'offline' || state.cloudStatus === 'error') updateBadge('offline', 'Offline');
+    if (state.cloudStatus === 'syncing') updateBadge('saving', 'Saving…');
+    else if (state.cloudStatus === 'synced') updateBadge('synced', 'Saved ✓');
+    else if (state.cloudStatus === 'offline') updateBadge('offline', 'Offline');
+    else if (state.cloudStatus === 'error') updateBadge('error', 'Retry');
     else updateBadge('', 'Cloud');
+  }
+
+  /* ---------- STARTUP ACCOUNT GATE (PBKDF2 -> SHA-256 RLS) ---------- */
+  function readStoredAccount() {
+    try {
+      const raw = localStorage.getItem(ACCOUNT_LS_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && CloudSync.isValidCode(parsed.syncCode)) {
+        return {
+          username: typeof parsed.username === 'string' && parsed.username.trim() ? parsed.username.trim() : 'sync-code',
+          syncCode: String(parsed.syncCode).trim(),
+          createdAt: parsed.createdAt || new Date().toISOString(),
+          mode: parsed.mode === 'code' ? 'code' : 'account',
+        };
+      }
+    } catch (_) {
+      // ignore localStorage errors
+    }
+    return null;
+  }
+
+  function persistAccount(acct) {
+    try {
+      if (!acct) localStorage.removeItem(ACCOUNT_LS_KEY);
+      else localStorage.setItem(ACCOUNT_LS_KEY, JSON.stringify(acct));
+    } catch (_) {
+      // ignore quota errors
+    }
+  }
+
+  function setAuthError(msg) {
+    const el = $('authError');
+    if (!el) return;
+    if (!msg) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    el.textContent = msg;
+    el.hidden = false;
+  }
+
+  function setAuthModeUI(mode) {
+    state.authMode = ['login', 'create', 'code'].includes(mode) ? mode : 'login';
+    const isCode = state.authMode === 'code';
+    const isCreate = state.authMode === 'create';
+
+    document.querySelectorAll('.auth-tab').forEach((btn) => {
+      const act = !isCode && btn.dataset.authMode === state.authMode;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-selected', String(act));
+    });
+    $('authUserFields').hidden = isCode;
+    $('authCodeFields').hidden = !isCode;
+    $('authConfirmWrap').hidden = !isCreate;
+    $('authPassword').setAttribute('autocomplete', isCreate ? 'new-password' : 'current-password');
+    $('authToggleLegacyBtn').textContent = isCode ? '← Use Username & Password' : 'Have a Private Sync Code?';
+
+    if (isCode) {
+      $('authSubmitBtn').textContent = 'Connect Sync Code';
+      $('authNote').textContent = 'Enter your existing Private Sync Code (min 8 chars) to pull your cloud data.';
+    } else if (isCreate) {
+      $('authSubmitBtn').textContent = 'Create Account & Start';
+      $('authNote').textContent = 'Save your username & password to log in on both phone & tablet (no email reset).';
+    } else {
+      $('authSubmitBtn').textContent = 'Log In & Sync';
+      $('authNote').textContent = 'Your password never leaves this device — PBKDF2-SHA256 derives an encrypted sync key for Supabase.';
+    }
+    setAuthError('');
+  }
+
+  function showAuthGate(defaultMode = 'login') {
+    const gate = $('authGate');
+    const shell = $('appShell');
+    if (gate) gate.hidden = false;
+    if (shell) shell.setAttribute('inert', '');
+    setAuthModeUI(defaultMode);
+  }
+
+  function hideAuthGate() {
+    const gate = $('authGate');
+    const shell = $('appShell');
+    if (gate) gate.hidden = true;
+    if (shell) shell.removeAttribute('inert');
+  }
+
+  function setAuthBusy(busy, label) {
+    state.authBusy = busy;
+    const btn = $('authSubmitBtn');
+    if (btn) {
+      btn.disabled = busy;
+      if (busy && label) btn.textContent = label;
+      else if (!busy) setAuthModeUI(state.authMode);
+    }
+  }
+
+  async function reloadLocalState() {
+    state.settings = await PlannerDB.getSettings();
+    state.days = await PlannerDB.getAllDays();
+    state.mocks = await PlannerDB.getAllMocks();
+    state.pyqProgress = await PlannerDB.getAllPyqProgress();
+    state.selectedDay = getTodayDayNum();
+  }
+
+  async function applyCloudSyncResult(result) {
+    state.settings = await PlannerDB.saveSettings({ ...result.settings, preserveUpdatedAt: true });
+    for (const d of result.days) {
+      state.days[d.day] = await PlannerDB.saveDay(d, true);
+    }
+    for (const m of result.mocks) {
+      await PlannerDB.saveMock(m, true);
+    }
+    state.mocks = await PlannerDB.getAllMocks();
+    if (Array.isArray(result.pyqProgress) && result.pyqProgress.length > 0) {
+      await PlannerDB.bulkSavePyqProgress(result.pyqProgress, true);
+      state.pyqProgress = await PlannerDB.getAllPyqProgress();
+    }
+    state.selectedDay = getTodayDayNum();
+  }
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    if (state.authBusy) return;
+    setAuthError('');
+
+    if (!navigator.onLine) {
+      setAuthError('Internet required to log in or create an account. Once signed in, offline mode works automatically.');
+      return;
+    }
+
+    const mode = state.authMode;
+    try {
+      if (mode === 'code') {
+        const code = $('authLegacyCode').value.trim();
+        if (!CloudSync.isValidCode(code)) {
+          setAuthError('Enter a valid Private Sync Code (at least 8 characters).');
+          $('authLegacyCode').focus();
+          return;
+        }
+        setAuthBusy(true, 'Connecting…');
+        const exists = await CloudSync.checkAccountExists(code);
+        if (!exists) {
+          setAuthBusy(false);
+          setAuthError('No cloud data found for that Sync Code. Double-check spelling or use Create Account.');
+          return;
+        }
+        await PlannerDB.resetAll();
+        await reloadLocalState();
+        state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: code });
+        const result = await CloudSync.syncAll(code, state.settings, state.days, state.mocks, 'pull', state.pyqProgress);
+        await applyCloudSyncResult(result);
+        state.account = { username: 'Sync Code', syncCode: code, createdAt: new Date().toISOString(), mode: 'code' };
+        persistAccount(state.account);
+        state.cloudStatus = 'synced';
+        state.lastSyncedAt = new Date().toISOString();
+        setAuthBusy(false);
+        hideAuthGate();
+        applyTheme(state.settings.theme);
+        refreshCloudBadge();
+        renderPlan();
+        showToast('Signed in & synced ✓');
+        return;
+      }
+
+      const rawUser = $('authUsername').value;
+      const username = CloudSync.normalizeUsername(rawUser);
+      const password = $('authPassword').value;
+      if (username.length < 3) {
+        setAuthError('Username must be at least 3 characters.');
+        $('authUsername').focus();
+        return;
+      }
+      if (password.length < 8) {
+        setAuthError('Password must be at least 8 characters.');
+        $('authPassword').focus();
+        return;
+      }
+      if (mode === 'create') {
+        const confirmPw = $('authConfirmPassword').value;
+        if (password !== confirmPw) {
+          setAuthError('Passwords do not match.');
+          $('authConfirmPassword').focus();
+          return;
+        }
+      }
+
+      setAuthBusy(true, mode === 'create' ? 'Creating key…' : 'Unlocking…');
+      const syncCode = await CloudSync.deriveAccountSyncCode(username, password);
+
+      if (mode === 'create') {
+        setAuthBusy(true, 'Checking availability…');
+        const exists = await CloudSync.checkAccountExists(syncCode);
+        if (exists) {
+          setAuthBusy(false);
+          setAuthError('Account already exists — please use Log In.');
+          return;
+        }
+        setAuthBusy(true, 'Initializing cloud…');
+        await PlannerDB.resetAll();
+        await reloadLocalState();
+        const freshSettings = await PlannerDB.saveSettings({
+          ...PlannerDB.DEFAULT_SETTINGS,
+          startDate: DEFAULT_START_DATE,
+          theme: state.settings ? state.settings.theme : 'light',
+          syncCode,
+          updatedAt: new Date().toISOString(),
+          preserveUpdatedAt: true,
+        });
+        state.settings = freshSettings;
+        await CloudSync.pushSettings(syncCode, freshSettings);
+        await Promise.all(state.mocks.map((m) => CloudSync.pushMock(syncCode, m)));
+
+        state.account = { username, syncCode, createdAt: new Date().toISOString(), mode: 'account' };
+        persistAccount(state.account);
+        state.cloudStatus = 'synced';
+        state.lastSyncedAt = new Date().toISOString();
+        setAuthBusy(false);
+        hideAuthGate();
+        applyTheme(state.settings.theme);
+        refreshCloudBadge();
+        renderPlan();
+        showToast(`Welcome, ${username}! Account synced ✓`);
+        return;
+      }
+
+      // Log In flow: pull ALL cloud rows BEFORE unlocking workspace
+      setAuthBusy(true, 'Pulling cloud data…');
+      const exists = await CloudSync.checkAccountExists(syncCode);
+      if (!exists) {
+        setAuthBusy(false);
+        setAuthError('No account found for this username + password. Check spelling or switch to Create Account.');
+        return;
+      }
+      await PlannerDB.resetAll();
+      await reloadLocalState();
+      state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode });
+      const result = await CloudSync.syncAll(syncCode, state.settings, state.days, state.mocks, 'pull', state.pyqProgress);
+      await applyCloudSyncResult(result);
+
+      state.account = { username, syncCode, createdAt: new Date().toISOString(), mode: 'account' };
+      persistAccount(state.account);
+      state.cloudStatus = 'synced';
+      state.lastSyncedAt = new Date().toISOString();
+      setAuthBusy(false);
+      hideAuthGate();
+      applyTheme(state.settings.theme);
+      refreshCloudBadge();
+      renderPlan();
+      showToast(`Signed in as ${username} ✓`);
+    } catch (err) {
+      setAuthBusy(false);
+      setAuthError((err && err.message) ? err.message : 'Unable to reach Supabase. Please try again.');
+    }
   }
 
   function applyTheme(theme) {
@@ -253,22 +755,34 @@
     if (!navigator.onLine) {
       state.cloudStatus = 'offline';
       refreshCloudBadge();
+      if (state.activeTab === 'data') renderCloudStatusText();
       return;
     }
+    state.pendingSyncOps++;
     state.cloudStatus = 'syncing';
     refreshCloudBadge();
     fn(code)
       .then(() => {
-        state.cloudStatus = 'synced';
+        state.pendingSyncOps = Math.max(0, state.pendingSyncOps - 1);
+        state.cloudStatus = state.pendingSyncOps > 0 ? 'syncing' : 'synced';
         state.lastSyncedAt = new Date().toISOString();
         refreshCloudBadge();
         if (state.activeTab === 'data') renderCloudStatusText();
       })
       .catch(() => {
+        state.pendingSyncOps = Math.max(0, state.pendingSyncOps - 1);
         state.cloudStatus = 'error';
         refreshCloudBadge();
         if (state.activeTab === 'data') renderCloudStatusText();
       });
+  }
+
+  async function flushAllBeforeSync() {
+    flushPendingNote();
+    flushPendingPyqNum();
+    if (typeof CloudSync.flushPyqProgress === 'function') {
+      await CloudSync.flushPyqProgress().catch(() => {});
+    }
   }
 
   async function persistDay(dayObj) {
@@ -385,7 +899,25 @@
       state.pyqProgress[qId] = saved;
       const code = state.settings && state.settings.syncCode;
       if (CloudSync.isValidCode(code)) {
-        CloudSync.pushPyqProgress(code, saved).catch(() => {});
+        if (!navigator.onLine) {
+          state.cloudStatus = 'offline';
+          refreshCloudBadge();
+        } else {
+          state.cloudStatus = 'syncing';
+          refreshCloudBadge();
+          CloudSync.pushPyqProgress(code, saved)
+            .then(() => {
+              state.cloudStatus = 'synced';
+              state.lastSyncedAt = new Date().toISOString();
+              refreshCloudBadge();
+              if (state.activeTab === 'data') renderCloudStatusText();
+            })
+            .catch(() => {
+              state.cloudStatus = 'error';
+              refreshCloudBadge();
+              if (state.activeTab === 'data') renderCloudStatusText();
+            });
+        }
       }
     } finally {
       if (!quiet) setTimeout(() => setSaving(false), 80);
@@ -410,8 +942,10 @@
     state.pyqLoading = true;
     state.pyqError = null;
     try {
-      const resp = await fetch('./data/questions.json');
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const pref = questionsPrefetch;
+      questionsPrefetch = null;
+      const resp = (pref ? await pref : null) || await fetch('./data/questions.json');
+      if (!resp || !resp.ok) throw new Error(resp ? `HTTP ${resp.status}` : 'Network error');
       const json = await resp.json();
       if (!json || !Array.isArray(json.questions)) throw new Error('Invalid questions.json');
 
@@ -433,10 +967,11 @@
       state.pyqLoaded = true;
       state.pyqError = null;
     } catch (err) {
+      questionsPrefetch = null;
       state.pyqError = err && err.message ? err.message : 'Failed to load questions';
     } finally {
       state.pyqLoading = false;
-      renderTodayPyqCard();
+      if (state.activeTab === 'plan') renderTodayPyqCard();
       if (state.activeTab === 'pyqs') renderPyqs();
       if (state.activeTab === 'stats') renderStats();
       if (state.activeTab === 'data') renderDataTab();
@@ -693,19 +1228,6 @@
     }
   }
 
-  function numericMatches(userVal, ansVal) {
-    const uStr = String(userVal ?? '').trim();
-    const aStr = String(ansVal ?? '').trim();
-    if (!uStr || !aStr) return false;
-    if (uStr.toLowerCase() === aStr.toLowerCase()) return true;
-    const uNum = Number(uStr);
-    const aNum = Number(aStr);
-    if (Number.isFinite(uNum) && Number.isFinite(aNum)) {
-      return Math.abs(uNum - aNum) <= 0.005;
-    }
-    return false;
-  }
-
   /* ---------- RENDER: PLANNER (TODAY) TAB ---------- */
   function renderHeader() {
     $('headerSubtitle').textContent = `Competishun UPO • ${dailyTotalTarget()} Qs/day • 9 Mocks`;
@@ -727,9 +1249,9 @@
       const st = dayStats(obj);
       const dt = dateForDay(d);
       const weekday = dt.toLocaleDateString('en-IN', { weekday: 'short' }).slice(0, 3);
-      const pDone = obj.physics.checked || obj.physics.done >= state.settings.targets.physics;
-      const cDone = obj.chemistry.checked || obj.chemistry.done >= state.settings.targets.chemistry;
-      const mDone = obj.maths.checked || obj.maths.done >= state.settings.targets.maths;
+      const pDone = isSubjectDone(obj.physics, state.settings.targets.physics);
+      const cDone = isSubjectDone(obj.chemistry, state.settings.targets.chemistry);
+      const mDone = isSubjectDone(obj.maths, state.settings.targets.maths);
       const hasMock = Boolean(getMockForDay(d));
       html.push(`
         <button class="day-chip ${d === state.selectedDay ? 'active' : ''} ${st.complete ? 'is-complete' : ''}" data-day="${d}" type="button">
@@ -760,8 +1282,18 @@
     const week = Math.ceil(d / 7);
     const obj = state.days[d];
     const st = dayStats(obj);
+    const rawToday = getRawDayDiff(new Date(), state.settings.startDate);
+    const preStartDays = rawToday < 1 ? (1 - rawToday) : 0;
+    const day1Short = formatShortDate(dateForDay(1));
 
-    $('dayKicker').textContent = `Week ${week} • Day ${d} of 21`;
+    const kickerEl = $('dayKicker');
+    if (preStartDays > 0 && d === 1) {
+      kickerEl.innerHTML = `Week ${week} • Day ${d} of 21 <span class="starts-chip">Starts in ${preStartDays}d • Day 1 = ${escapeHtml(day1Short)}</span>`;
+    } else if (preStartDays > 0) {
+      kickerEl.innerHTML = `Week ${week} • Day ${d} of 21 <span class="starts-chip">Starts in ${preStartDays}d</span>`;
+    } else {
+      kickerEl.textContent = `Week ${week} • Day ${d} of 21`;
+    }
     $('dayDateHeading').textContent = formatDisplayDate(dateForDay(d));
 
     const circ = 119.38;
@@ -867,7 +1399,7 @@
       const target = state.settings.targets[s.key];
       const rec = obj[s.key] || { done: 0, checked: false };
       const done = Math.min(target, Math.max(0, Number(rec.done) || 0));
-      const completed = Boolean(rec.checked) || done >= target;
+      const completed = isSubjectDone(rec, target);
       const pct = target > 0 ? Math.round((done / target) * 100) : 0;
       const remaining = Math.max(0, target - done);
       return `
@@ -903,11 +1435,11 @@
       const toggleComplete = async () => {
         const dayObj = state.days[state.selectedDay];
         const target = state.settings.targets[key];
-        const currentlyDone = dayObj[key].checked || dayObj[key].done >= target;
+        const currentlyDone = isSubjectDone(dayObj[key], target);
         dayObj[key] = currentlyDone
           ? { done: 0, checked: false }
           : { done: target, checked: true };
-        renderPlan();
+        renderPlanProgressOnly();
         await persistDay(dayObj);
         showToast(currentlyDone ? `${key[0].toUpperCase() + key.slice(1)} unchecked` : `${key[0].toUpperCase() + key.slice(1)} done ✓`);
       };
@@ -921,7 +1453,7 @@
           const target = state.settings.targets[key];
           const next = Math.min(target, Math.max(0, (Number(dayObj[key].done) || 0) + delta));
           dayObj[key] = { done: next, checked: next >= target };
-          renderPlan();
+          renderPlanProgressOnly();
           await persistDay(dayObj);
         });
       });
@@ -964,6 +1496,12 @@
     if (document.activeElement !== noteEl) {
       noteEl.value = obj.note || '';
     }
+  }
+
+  function renderPlanProgressOnly() {
+    renderWeekAndStrip();
+    renderDayCard();
+    renderSubjects();
   }
 
   function renderPlan() {
@@ -1316,7 +1854,7 @@
       : [];
     const hasMedia = mediaPaths.length > 0;
     const isMcq = currentQ.type === 'mcq';
-    const isBonus = String(currentQ.answer || '').trim().toUpperCase() === 'BONUS';
+    const isBonus = isBonusKey(currentQ.answer);
     const revealed = Boolean(prog.answerRevealed);
 
     const statusChip = prog.status === 'done'
@@ -1423,14 +1961,20 @@
           ${showSubtopic ? `<span class="q-subtopic-chip">${escapeHtml(currentQ.subtopic)}</span>` : ''}
           <span class="q-type-tag">${isMcq ? 'MCQ' : 'Numerical'}</span>
         </div>
-        <div class="q-stem" id="pyqStemEl">${renderRichHtml(currentQ.stem, hasMedia, false)}</div>
-        ${mediaHtml}
-        ${interactiveHtml}
-        <div class="answer-section">
-          <button type="button" class="answer-toggle-btn ${revealed ? 'revealed' : ''}" id="pyqAnswerToggleBtn" aria-expanded="${revealed}">
-            ${revealed ? 'Hide Answer' : 'Show Answer'}
-          </button>
-          ${answerBoxHtml}
+        <div class="q-split-body">
+          <div class="q-col-stem">
+            <div class="q-stem" id="pyqStemEl">${renderRichHtml(currentQ.stem, hasMedia, false)}</div>
+            ${mediaHtml}
+          </div>
+          <div class="q-col-answer">
+            ${interactiveHtml}
+            <div class="answer-section">
+              <button type="button" class="answer-toggle-btn ${revealed ? 'revealed' : ''}" id="pyqAnswerToggleBtn" aria-expanded="${revealed}">
+                ${revealed ? 'Hide Answer' : 'Show Answer'}
+              </button>
+              ${answerBoxHtml}
+            </div>
+          </div>
         </div>
       </article>
     `;
@@ -1495,6 +2039,14 @@
           renderPyqs('auto');
         }
       });
+      numInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          flushPendingPyqNum();
+          if (getPyqProg(currentQ.id).answerRevealed) renderPyqs('auto');
+          else showToast('Numerical answer saved');
+        }
+      });
       if (clearBtn) {
         clearBtn.addEventListener('click', async () => {
           pyqNumPending = null;
@@ -1541,7 +2093,160 @@
     state.lightboxZoom = 1;
   }
 
+  /* ---------- 3-HOUR JEE MAIN CBT MOCK TIMER ---------- */
+  function formatTimerMs(ms) {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function loadMockTimer() {
+    try {
+      const raw = localStorage.getItem(TIMER_LS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.status === 'running' && Number.isFinite(parsed.endAtMs)) {
+            const rem = Math.max(0, parsed.endAtMs - Date.now());
+            state.timer = rem > 0
+              ? { status: 'running', endAtMs: parsed.endAtMs, remainingMs: rem }
+              : { status: 'done', endAtMs: null, remainingMs: 0 };
+            if (state.timer.status === 'running') ensureMockTimerLoop();
+            return;
+          }
+          const rem = Number.isFinite(parsed.remainingMs)
+            ? Math.min(TIMER_DURATION_MS, Math.max(0, parsed.remainingMs))
+            : TIMER_DURATION_MS;
+          const st = parsed.status === 'paused' && rem > 0 && rem < TIMER_DURATION_MS
+            ? 'paused'
+            : (rem === 0 ? 'done' : 'idle');
+          state.timer = { status: st, endAtMs: null, remainingMs: rem };
+          return;
+        }
+      }
+    } catch (_) {
+      // ignore localStorage errors
+    }
+    state.timer = { status: 'idle', endAtMs: null, remainingMs: TIMER_DURATION_MS };
+  }
+
+  function persistMockTimer() {
+    try {
+      localStorage.setItem(TIMER_LS_KEY, JSON.stringify({
+        status: state.timer.status,
+        endAtMs: state.timer.endAtMs,
+        remainingMs: state.timer.remainingMs,
+      }));
+    } catch (_) {
+      // ignore quota errors
+    }
+  }
+
+  function stopMockTimerLoop() {
+    if (mockTimerInterval) {
+      clearInterval(mockTimerInterval);
+      mockTimerInterval = null;
+    }
+  }
+
+  function ensureMockTimerLoop() {
+    if (mockTimerInterval) return;
+    mockTimerInterval = setInterval(() => {
+      if (state.timer.status !== 'running' || !Number.isFinite(state.timer.endAtMs)) {
+        stopMockTimerLoop();
+        return;
+      }
+      const rem = Math.max(0, state.timer.endAtMs - Date.now());
+      state.timer.remainingMs = rem;
+      if (rem <= 0) {
+        state.timer.status = 'done';
+        state.timer.endAtMs = null;
+        stopMockTimerLoop();
+        persistMockTimer();
+        renderMockTimer();
+        showToast("Time's up! 3 hours complete");
+        return;
+      }
+      if (state.activeTab === 'mocks') renderMockTimer();
+    }, 1000);
+  }
+
+  function renderMockTimer() {
+    const card = $('mockTimerCard');
+    const disp = $('mockTimerDisplay');
+    const statusEl = $('mockTimerStatus');
+    const toggleBtn = $('mockTimerToggleBtn');
+    const resetBtn = $('mockTimerResetBtn');
+    if (!card || !disp || !statusEl || !toggleBtn || !resetBtn) return;
+
+    const rem = state.timer.status === 'running' && Number.isFinite(state.timer.endAtMs)
+      ? Math.max(0, state.timer.endAtMs - Date.now())
+      : state.timer.remainingMs;
+    state.timer.remainingMs = rem;
+
+    const isDone = state.timer.status === 'done' || rem <= 0;
+    const isWarn5 = !isDone && rem <= 5 * 60 * 1000;
+    const isWarn30 = !isDone && !isWarn5 && rem <= 30 * 60 * 1000;
+    const isRunning = state.timer.status === 'running' && !isDone;
+
+    card.classList.toggle('is-running', isRunning);
+    card.classList.toggle('warn-30', isWarn30);
+    card.classList.toggle('warn-5', isWarn5);
+    card.classList.toggle('is-done', isDone);
+
+    disp.textContent = formatTimerMs(rem);
+    if (isDone) statusEl.textContent = "Time's up! Stop writing";
+    else if (isWarn5) statusEl.textContent = '≤5m left • Final check!';
+    else if (isWarn30) statusEl.textContent = '≤30m left • Wrap up!';
+    else if (isRunning) statusEl.textContent = 'Running • 3h CBT mock';
+    else if (state.timer.status === 'paused') statusEl.textContent = 'Paused • Saved on device';
+    else statusEl.textContent = '3h 00m • Ready';
+
+    toggleBtn.textContent = isRunning ? 'Pause' : (state.timer.status === 'paused' ? 'Resume' : 'Start');
+    toggleBtn.disabled = isDone;
+    resetBtn.disabled = state.timer.status === 'idle' && rem === TIMER_DURATION_MS;
+  }
+
+  function toggleMockTimer() {
+    if (state.timer.status === 'running') {
+      const rem = Math.max(0, (state.timer.endAtMs || Date.now()) - Date.now());
+      state.timer = { status: rem > 0 ? 'paused' : 'done', endAtMs: null, remainingMs: rem };
+      stopMockTimerLoop();
+      persistMockTimer();
+      renderMockTimer();
+      showToast(rem > 0 ? 'Mock timer paused' : "Time's up!");
+    } else {
+      const rem = state.timer.remainingMs > 0 ? state.timer.remainingMs : TIMER_DURATION_MS;
+      state.timer = { status: 'running', endAtMs: Date.now() + rem, remainingMs: rem };
+      persistMockTimer();
+      ensureMockTimerLoop();
+      renderMockTimer();
+      showToast('3-hour mock timer started');
+    }
+  }
+
+  function resetMockTimer() {
+    if (state.timer.status === 'running' || state.timer.remainingMs < TIMER_DURATION_MS) {
+      if (state.timer.remainingMs < TIMER_DURATION_MS - 10000 && !confirm('Reset the 3-hour mock timer back to 03:00:00?')) {
+        return;
+      }
+    }
+    stopMockTimerLoop();
+    state.timer = { status: 'idle', endAtMs: null, remainingMs: TIMER_DURATION_MS };
+    persistMockTimer();
+    renderMockTimer();
+    showToast('Timer reset to 03:00:00');
+  }
+
   /* ---------- RENDER: MOCKS TAB ---------- */
+  function mockChronoKey(m) {
+    if (m.date && /^\d{4}-\d{2}-\d{2}/.test(m.date)) return m.date.slice(0, 10);
+    if (m.isScheduled && m.scheduledDay) return formatISODate(dateForDay(m.scheduledDay));
+    return (m.createdAt || '').slice(0, 10) || '9999-99-99';
+  }
+
   function renderMockChart(attempted) {
     const wrap = $('mockChartWrap');
     const hint = $('chartHint');
@@ -1551,29 +2256,38 @@
       return;
     }
     const ordered = [...attempted].sort((a, b) => {
-      if (a.isScheduled && b.isScheduled) return (a.scheduledDay || 0) - (b.scheduledDay || 0);
-      return (a.date || '').localeCompare(b.date || '');
+      const ak = mockChronoKey(a);
+      const bk = mockChronoKey(b);
+      if (ak !== bk) return ak.localeCompare(bk);
+      return ((a.scheduledDay || 99) - (b.scheduledDay || 99)) || (a.createdAt || '').localeCompare(b.createdAt || '');
     });
     hint.textContent = 'Solid: Score • Hollow: 99%ile';
 
     const W = 340;
-    const H = 170;
-    const padL = 32;
+    const H = 182;
+    const padL = 34;
     const padR = 16;
     const padT = 18;
-    const padB = 26;
+    const padB = 30;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const maxY = 300;
-    const minY = Math.min(0, ...ordered.map((m) => Number(m.total) || 0));
+    const lowest = Math.min(...ordered.map((m) => Number(m.total ?? 0)));
+    const minY = lowest < 0
+      ? Math.max(-75, Math.min(-25, Math.floor((lowest - 10) / 25) * 25))
+      : 0;
 
     const xOf = (i) => (ordered.length === 1 ? padL + plotW / 2 : padL + (i / (ordered.length - 1)) * plotW);
     const yOf = (v) => padT + plotH - ((v - minY) / (maxY - minY || 1)) * plotH;
 
-    const guides = [0, 100, 200, 300].filter((g) => g >= minY).map((g) => {
+    const rawGuides = minY < 0
+      ? [-75, -50, -25, 0, 100, 200, 300]
+      : [0, 100, 200, 300];
+    const guides = rawGuides.filter((g) => g >= minY).map((g) => {
       const y = yOf(g);
-      return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />
-              <text x="${padL - 5}" y="${y + 4}" text-anchor="end" font-size="10" fill="var(--muted)">${g}</text>`;
+      const isZeroAxis = g === 0 && minY < 0;
+      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${isZeroAxis ? 'var(--muted)' : 'var(--border)'}" stroke-width="${isZeroAxis ? '1.2' : '1'}" ${isZeroAxis ? '' : 'stroke-dasharray="3 3"'} />
+              <text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-weight="${isZeroAxis ? '700' : '400'}" fill="var(--muted)">${g}</text>`;
     }).join('');
 
     const p99Pts = ordered
@@ -1584,18 +2298,20 @@
       return `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(Number(m.p99)).toFixed(1)}" r="3.5" fill="var(--surface)" stroke="var(--muted)" stroke-width="1.8" />`;
     }).join('');
 
-    const pts = ordered.map((m, i) => `${xOf(i).toFixed(1)},${yOf(Number(m.total) || 0).toFixed(1)}`).join(' ');
+    const pts = ordered.map((m, i) => `${xOf(i).toFixed(1)},${yOf(Number(m.total ?? 0)).toFixed(1)}`).join(' ');
     const dots = ordered.map((m, i) => {
+      const val = Number(m.total ?? 0);
       const cx = xOf(i);
-      const cy = yOf(Number(m.total) || 0);
+      const cy = yOf(val);
       const lbl = m.isScheduled ? `M${(m.week - 1) * 3 + m.slot}` : `#${i + 1}`;
-      return `<circle cx="${cx}" cy="${cy}" r="4.5" fill="var(--accent)" stroke="var(--surface)" stroke-width="2" />
-              <text x="${cx}" y="${Math.max(11, cy - 9)}" text-anchor="middle" font-size="10" font-weight="700" fill="var(--text)">${m.total}</text>
-              <text x="${cx}" y="${H - 7}" text-anchor="middle" font-size="9" fill="var(--muted)">${lbl}</text>`;
+      const textY = cy < padT + 14 ? Math.min(padT + plotH - 4, cy + 14) : Math.max(11, cy - 9);
+      return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.5" fill="${val < 0 ? 'var(--danger)' : 'var(--accent)'}" stroke="var(--surface)" stroke-width="2" />
+              <text x="${cx.toFixed(1)}" y="${textY.toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${val < 0 ? 'var(--danger)' : 'var(--text)'}">${val}</text>
+              <text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="9" fill="var(--muted)">${lbl}</text>`;
     }).join('');
 
     wrap.innerHTML = `
-      <svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:190px;display:block" role="img" aria-label="Mock score vs 99 percentile chart">
+      <svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:200px;display:block" role="img" aria-label="Mock score vs 99 percentile chart">
         ${guides}
         ${p99Pts.length > 1 ? `<polyline fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="4 3" points="${p99Pts.join(' ')}" />` : ''}
         ${p99Dots}
@@ -1610,14 +2326,26 @@
     const dCls = diffClass(m.category);
     const schedDate = m.isScheduled ? formatShortDate(dateForDay(m.scheduledDay)) : '';
     const dateTxt = done && m.date ? formatShortDate(parseLocalDate(m.date)) : schedDate;
-    const delta = done && m.p99 ? m.total - m.p99 : null;
+    const totalVal = m.total ?? 0;
+    const delta = done && m.p99 ? totalVal - m.p99 : null;
     const mockNo = m.isScheduled ? `W${m.week} • M${(m.week - 1) * 3 + m.slot} (Day ${m.scheduledDay})` : (m.type || 'Extra Mock');
+    const details = (m.details && typeof m.details === 'object') ? m.details : {};
+    const summary = (details.cbt && details.cbt.summary)
+      ? details.cbt.summary
+      : (details.summary && typeof details.summary === 'object' ? details.summary : null);
+    const hasCbtReview = Boolean(details.cbt && Array.isArray(details.cbt.responses) && details.cbt.responses.length > 0);
+    const isCbtSource = details.source === 'cbt' || details.entryMode === 'cbt';
+    const isOmrSource = details.source === 'omr' || details.entryMode === 'omr';
+    const modeLabel = isCbtSource ? 'CBT' : isOmrSource ? 'OMR' : details.entryMode === 'key' ? '75-Q Key' : details.entryMode === 'cwu' ? 'C/W/U' : '';
+    const hasActiveCbt = Boolean(window.CbtEngine && typeof window.CbtEngine.hasActiveSession === 'function' && window.CbtEngine.hasActiveSession(m.id));
+    const hasNeg = m.negative !== '' && m.negative !== null && m.negative !== undefined;
 
     return `
       <article class="mock-card ${done ? 'attempted' : 'pending'}" data-id="${escapeHtml(m.id)}">
         <div class="mock-badges-row">
           <span class="diff-badge ${dCls}">${escapeHtml(m.category || 'Moderate')}</span>
           ${m.p99 ? `<span class="p99-chip">99%ile: ${m.p99}</span>` : ''}
+          ${done && modeLabel ? `<span class="mock-mode-badge ${isCbtSource ? 'cbt' : ''}">${escapeHtml(modeLabel)}</span>` : ''}
           ${done && delta !== null ? `<span class="p99-delta ${delta >= 0 ? 'above' : 'below'}">${delta >= 0 ? `+${delta} above 99%ile ✓` : `${delta} vs 99%ile`}</span>` : ''}
         </div>
         <div class="mock-card-top">
@@ -1626,20 +2354,27 @@
             <div class="mock-meta">${escapeHtml(mockNo)}${dateTxt ? ` • ${escapeHtml(dateTxt)}` : ''}</div>
           </div>
           ${done
-            ? `<div class="mock-score-badge">${m.total}<small> /300</small></div>`
+            ? `<div class="mock-score-badge">${totalVal}<small> /300</small></div>`
             : `<span class="mock-pending-badge">Pending</span>`}
         </div>
         ${done ? `
           <div class="mock-pcm-row">
-            <span class="pcm-pill p">P: ${m.physics}</span>
-            <span class="pcm-pill c">C: ${m.chemistry}</span>
-            <span class="pcm-pill m">M: ${m.maths}</span>
-            ${m.negative !== '' && m.negative !== null && m.negative !== undefined ? `<span class="pcm-pill neg">Wrong: ${m.negative}</span>` : ''}
+            <span class="pcm-pill p">P: ${m.physics ?? 0}</span>
+            <span class="pcm-pill c">C: ${m.chemistry ?? 0}</span>
+            <span class="pcm-pill m">M: ${m.maths ?? 0}</span>
+            ${summary ? `<span class="pcm-pill cwu">${summary.c}C/${summary.w}W/${summary.u}U${summary.bonus ? ` (+${summary.bonus}B)` : ''}</span>` : ''}
+            ${summary && summary.acc !== null && summary.acc !== undefined ? `<span class="pcm-pill acc">Acc: ${summary.acc}%</span>` : ''}
+            ${hasNeg ? `<span class="pcm-pill neg">Neg: −${Math.abs(Number(m.negative) || 0)}</span>` : ''}
           </div>
         ` : (m.tagNote ? `<p class="mock-notes">${escapeHtml(m.tagNote)}</p>` : '')}
         ${done && m.notes ? `<p class="mock-notes">${escapeHtml(m.notes)}</p>` : ''}
+        <div class="mock-cbt-actions">
+          <button type="button" class="btn btn-primary" data-action="cbt">${hasActiveCbt ? 'Resume CBT' : (hasCbtReview ? 'Retake CBT' : 'Give CBT Mock')}</button>
+          ${hasCbtReview ? `<button type="button" class="btn btn-secondary" data-action="review-cbt">Review CBT</button>` : ''}
+          <button type="button" class="btn btn-secondary" data-action="omr">OMR Sheet</button>
+        </div>
         <div class="mock-actions">
-          <button type="button" class="btn ${done ? 'btn-secondary' : 'btn-primary'}" data-action="edit">${done ? 'Edit Score' : 'Log Score'}</button>
+          <button type="button" class="btn ${done ? 'btn-secondary' : 'btn-ghost'}" data-action="edit">${done ? 'Edit Score' : 'Log Score'}</button>
           ${done
             ? `<button type="button" class="btn btn-danger-outline" data-action="delete">${m.isScheduled ? 'Clear Score' : 'Delete'}</button>`
             : (!m.isScheduled ? `<button type="button" class="btn btn-danger-outline" data-action="delete">Delete</button>` : '')}
@@ -1649,6 +2384,7 @@
   }
 
   function renderMocks() {
+    renderMockTimer();
     const scheduled = state.mocks.filter((m) => m.isScheduled);
     const attempted = state.mocks.filter(isAttempted);
     const schedDone = scheduled.filter(isAttempted).length;
@@ -1659,11 +2395,11 @@
       $('mockAvg').textContent = '—';
       $('mockLatest').textContent = '—';
     } else {
-      const totals = attempted.map((m) => Number(m.total) || 0);
+      const totals = attempted.map((m) => Number(m.total ?? 0));
       const latestSorted = [...attempted].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
       $('mockBest').textContent = String(Math.max(...totals));
       $('mockAvg').textContent = String(Math.round(totals.reduce((a, b) => a + b, 0) / totals.length));
-      $('mockLatest').textContent = String(latestSorted[0].total);
+      $('mockLatest').textContent = String(latestSorted[0].total ?? 0);
     }
 
     document.querySelectorAll('#mockFilterRow .filter-pill').forEach((btn) => {
@@ -1701,6 +2437,12 @@
       const id = card.dataset.id;
       const m = state.mocks.find((x) => x.id === id);
       if (!m) return;
+      const cbtBtn = card.querySelector('[data-action="cbt"]');
+      if (cbtBtn) cbtBtn.addEventListener('click', () => launchCbtMock(m, 'cbt'));
+      const omrBtn = card.querySelector('[data-action="omr"]');
+      if (omrBtn) omrBtn.addEventListener('click', () => launchCbtMock(m, 'omr'));
+      const revBtn = card.querySelector('[data-action="review-cbt"]');
+      if (revBtn) revBtn.addEventListener('click', () => launchCbtReview(m));
       card.querySelector('[data-action="edit"]').addEventListener('click', () => openMockModal(m));
       const delBtn = card.querySelector('[data-action="delete"]');
       if (delBtn) {
@@ -1718,23 +2460,308 @@
           }
           setSaving(false);
           renderMocks();
-          renderDayMockBanner();
+          if (state.activeTab === 'plan') renderDayMockBanner();
           showToast(m.isScheduled ? 'Score cleared' : 'Mock deleted');
         });
       }
     });
   }
 
+  /* ---------- MOCK MODAL: 3 MODES (QUICK / C-W-U / 75-Q GRADER) ---------- */
+  function emptyCwuState() {
+    return {
+      physics: { c: '', w: '', u: '' },
+      chemistry: { c: '', w: '', u: '' },
+      maths: { c: '', w: '', u: '' },
+    };
+  }
+
+  function hasAnyCwuInput(cwuObj) {
+    return GRADER_SUBJ_META.some((m) => {
+      const e = cwuObj && cwuObj[m.key];
+      return e && (String(e.c ?? '').trim() !== '' || String(e.w ?? '').trim() !== '' || String(e.u ?? '').trim() !== '');
+    });
+  }
+
+  function hasAnyArrayContent(arr) {
+    return Array.isArray(arr) && arr.some((v) => String(v ?? '').trim() !== '');
+  }
+
+  function switchMockMode(mode) {
+    const valid = ['quick', 'cwu', 'key'].includes(mode) ? mode : 'quick';
+    state.mockEntryMode = valid;
+    document.querySelectorAll('.mock-mode-tab').forEach((btn) => {
+      const act = btn.dataset.mockMode === valid;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-selected', String(act));
+    });
+    $('mockPanelQuick').hidden = valid !== 'quick';
+    $('mockPanelCwu').hidden = valid !== 'cwu';
+    $('mockPanelKey').hidden = valid !== 'key';
+    const sheet = document.querySelector('#mockModal .modal-sheet');
+    if (sheet) sheet.classList.toggle('wide', valid === 'key');
+
+    if (valid === 'cwu') renderCwuCalculator();
+    if (valid === 'key') {
+      renderGraderSummary();
+      renderGraderGrid();
+    }
+    if (valid === 'quick') updateMockTotalPreview();
+  }
+
+  function renderCwuCalculator() {
+    const grid = $('cwuGrid');
+    if (!grid) return;
+    grid.innerHTML = `
+      <div class="cwu-row-head" aria-hidden="true">
+        <span>Subject</span>
+        <span>C (+4)</span>
+        <span>W (−1)</span>
+        <span>U (0)</span>
+        <span>Score</span>
+      </div>
+      ${GRADER_SUBJ_META.map((meta) => {
+        const e = state.mockCwu[meta.key] || { c: '', w: '', u: '' };
+        const calc = calcCwuSubject(e);
+        return `
+          <div class="cwu-row ${meta.cls} ${calc.error ? 'has-warn' : ''}" data-cwu-subj="${meta.key}">
+            <span class="cwu-subj">${meta.label}</span>
+            <input type="number" min="0" max="25" step="1" inputmode="numeric" class="text-input cwu-input" data-field="c" aria-label="${meta.label} correct" placeholder="0" value="${escapeHtml(e.c)}" />
+            <input type="number" min="0" max="25" step="1" inputmode="numeric" class="text-input cwu-input" data-field="w" aria-label="${meta.label} wrong" placeholder="0" value="${escapeHtml(e.w)}" />
+            <input type="number" min="0" max="25" step="1" inputmode="numeric" class="text-input cwu-input" data-field="u" aria-label="${meta.label} unattempted" placeholder="${calc.u}" value="${escapeHtml(e.u)}" />
+            <div class="cwu-score-col">
+              <strong>${calc.score}</strong>
+              <small>${calc.acc !== null ? `${calc.acc}%` : '—'}</small>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    `;
+
+    grid.querySelectorAll('.cwu-input').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const row = inp.closest('.cwu-row');
+        const subj = row.dataset.cwuSubj;
+        const field = inp.dataset.field;
+        state.mockCwu[subj][field] = inp.value;
+        const calc = calcCwuSubject(state.mockCwu[subj]);
+        row.classList.toggle('has-warn', Boolean(calc.error));
+        const uInp = row.querySelector('[data-field="u"]');
+        if (uInp && field !== 'u' && String(state.mockCwu[subj].u).trim() === '') {
+          uInp.placeholder = String(calc.u);
+        }
+        const scoreCol = row.querySelector('.cwu-score-col');
+        if (scoreCol) {
+          scoreCol.innerHTML = `<strong>${calc.score}</strong><small>${calc.acc !== null ? `${calc.acc}%` : '—'}</small>`;
+        }
+        updateCwuSummary();
+      });
+    });
+
+    updateCwuSummary();
+  }
+
+  function updateCwuSummary() {
+    const warnEl = $('cwuWarn');
+    const sumEl = $('cwuSummary');
+    if (!warnEl || !sumEl) return;
+    const res = calcCwuPaper(state.mockCwu);
+    if (res.warnings.length > 0) {
+      warnEl.hidden = false;
+      warnEl.textContent = res.warnings.join(' • ');
+    } else {
+      warnEl.hidden = true;
+      warnEl.textContent = '';
+    }
+    const p99Val = parseStrictNumber($('mockP99').value);
+    const delta = p99Val !== null && p99Val > 0 ? res.total - Math.trunc(p99Val) : null;
+    sumEl.innerHTML = `
+      <div class="cwu-summary-grid">
+        <div class="cwu-stat"><span>Total</span><strong>${res.total} / 300</strong></div>
+        <div class="cwu-stat"><span>C / W / U</span><strong>${res.c} / ${res.w} / ${res.u}</strong></div>
+        <div class="cwu-stat"><span>Negative</span><strong>−${res.neg}</strong></div>
+        <div class="cwu-stat"><span>Accuracy</span><strong>${res.acc !== null ? `${res.acc}%` : '—'}</strong></div>
+      </div>
+      ${delta !== null ? `<div class="grader-meta-strip">vs 99%ile (${Math.trunc(p99Val)}): <strong>${delta >= 0 ? `+${delta} above ✓` : `${delta}`}</strong></div>` : ''}
+    `;
+  }
+
+  function applyMarksToQuickFields(summary) {
+    $('mockPhysics').value = String(summary.physics.score);
+    $('mockChemistry').value = String(summary.chemistry.score);
+    $('mockMaths').value = String(summary.maths.score);
+    $('mockNegative').value = String(summary.neg);
+    updateMockTotalPreview();
+  }
+
+  function renderGraderSummary() {
+    const sumEl = $('graderSummary');
+    if (!sumEl) return;
+    const { summary } = grade75Paper(state.mockKey, state.mockResp);
+    const p99Val = parseStrictNumber($('mockP99').value);
+    const delta = p99Val !== null && p99Val > 0 ? summary.total - Math.trunc(p99Val) : null;
+
+    document.querySelectorAll('.grader-subj-tab').forEach((btn) => {
+      const act = btn.dataset.graderSubj === state.mockGraderSubj;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-selected', String(act));
+    });
+
+    sumEl.innerHTML = `
+      <div class="grader-summary-total">
+        <span>Total <strong>${summary.total}</strong> / 300</span>
+        <span>${summary.c}C • ${summary.w}W • ${summary.u}U${summary.bonus ? ` • ${summary.bonus}B` : ''}</span>
+      </div>
+      <div class="grader-summary-pills">
+        ${GRADER_SUBJ_META.map((m) => {
+          const s = summary[m.key];
+          return `<span class="grader-subj-pill ${m.cls} ${state.mockGraderSubj === m.key ? 'active' : ''}">${m.short}: ${s.score}/100</span>`;
+        }).join('')}
+      </div>
+      <div class="grader-meta-strip">
+        <span>Neg: <strong>−${summary.neg}</strong></span>
+        <span>Acc: <strong>${summary.acc !== null ? `${summary.acc}%` : '—'}</strong></span>
+        ${delta !== null ? `<span>vs 99%ile: <strong>${delta >= 0 ? `+${delta}` : delta}</strong></span>` : ''}
+        ${summary.nokey > 0 ? `<span>No key: <strong>${summary.nokey}</strong></span>` : ''}
+      </div>
+    `;
+  }
+
+  function formatGraderMark(g) {
+    if (g.status === 'correct') return { cls: 'pos', text: '+4' };
+    if (g.status === 'bonus') return { cls: 'bonus', text: '+4B' };
+    if (g.status === 'wrong') return { cls: 'neg', text: '−1' };
+    if (g.status === 'nokey') return { cls: 'nokey', text: '—' };
+    return { cls: 'zero', text: '0' };
+  }
+
+  function renderGraderGrid() {
+    const grid = $('graderGrid');
+    if (!grid) return;
+    const meta = GRADER_SUBJ_META.find((m) => m.key === state.mockGraderSubj) || GRADER_SUBJ_META[0];
+    const html = [];
+
+    for (let local = 0; local < 25; local++) {
+      if (local === 0) {
+        html.push(`<div class="grader-section-hdr">${meta.label} Section A — MCQ (Q${meta.offset + 1}–${meta.offset + 20})</div>`);
+      } else if (local === 20) {
+        html.push(`<div class="grader-section-hdr">${meta.label} Section B — Numerical (Q${meta.offset + 21}–${meta.offset + 25})</div>`);
+      }
+      const idx = meta.offset + local;
+      const isMcq = local < 20;
+      const keyVal = String(state.mockKey[idx] ?? '').trim();
+      const respVal = String(state.mockResp[idx] ?? '').trim();
+      const g = gradeAnswer(keyVal, respVal, isMcq ? 'mcq' : 'numerical');
+      const mk = formatGraderMark(g);
+
+      const keyControl = isMcq
+        ? `<select class="grader-select" data-idx="${idx}" data-role="key" aria-label="Q${idx + 1} official key">
+            <option value=""${keyVal === '' ? ' selected' : ''}>—</option>
+            <option value="1"${keyVal === '1' ? ' selected' : ''}>1</option>
+            <option value="2"${keyVal === '2' ? ' selected' : ''}>2</option>
+            <option value="3"${keyVal === '3' ? ' selected' : ''}>3</option>
+            <option value="4"${keyVal === '4' ? ' selected' : ''}>4</option>
+            <option value="BONUS"${keyVal.toUpperCase() === 'BONUS' ? ' selected' : ''}>BONUS</option>
+            <option value="DROP"${keyVal.toUpperCase() === 'DROP' ? ' selected' : ''}>DROP</option>
+          </select>`
+        : `<input type="text" class="grader-input" data-idx="${idx}" data-role="key" inputmode="decimal" autocomplete="off" placeholder="Key/DROP" value="${escapeHtml(keyVal)}" aria-label="Q${idx + 1} official key" />`;
+
+      const respControl = isMcq
+        ? `<select class="grader-select" data-idx="${idx}" data-role="resp" aria-label="Q${idx + 1} your response">
+            <option value=""${respVal === '' ? ' selected' : ''}>—</option>
+            <option value="1"${respVal === '1' ? ' selected' : ''}>1</option>
+            <option value="2"${respVal === '2' ? ' selected' : ''}>2</option>
+            <option value="3"${respVal === '3' ? ' selected' : ''}>3</option>
+            <option value="4"${respVal === '4' ? ' selected' : ''}>4</option>
+          </select>`
+        : `<input type="text" class="grader-input" data-idx="${idx}" data-role="resp" inputmode="decimal" autocomplete="off" placeholder="Resp" value="${escapeHtml(respVal)}" aria-label="Q${idx + 1} your response" />`;
+
+      html.push(`
+        <div class="grader-row st-${g.status}" data-row-idx="${idx}">
+          <span class="grader-qnum">Q${idx + 1}<small class="grader-qtype">${isMcq ? 'MCQ' : 'NUM'}</small></span>
+          ${keyControl}
+          ${respControl}
+          <span class="grader-mark ${mk.cls}">${mk.text}</span>
+        </div>
+      `);
+    }
+
+    grid.innerHTML = html.join('');
+
+    const onUpdate = (el) => {
+      const idx = Number(el.dataset.idx);
+      const role = el.dataset.role;
+      if (role === 'key') state.mockKey[idx] = el.value;
+      else state.mockResp[idx] = el.value;
+      const isMcq = (idx % 25) < 20;
+      const g = gradeAnswer(state.mockKey[idx], state.mockResp[idx], isMcq ? 'mcq' : 'numerical');
+      const mk = formatGraderMark(g);
+      const row = el.closest('.grader-row');
+      if (row) {
+        row.className = `grader-row st-${g.status}`;
+        const markEl = row.querySelector('.grader-mark');
+        if (markEl) {
+          markEl.className = `grader-mark ${mk.cls}`;
+          markEl.textContent = mk.text;
+        }
+      }
+      renderGraderSummary();
+    };
+
+    grid.querySelectorAll('.grader-select').forEach((sel) => sel.addEventListener('change', () => onUpdate(sel)));
+    grid.querySelectorAll('.grader-input').forEach((inp) => inp.addEventListener('input', () => onUpdate(inp)));
+  }
+
+  function applyGraderPaste() {
+    const keyTokens = parseBulkTokens($('graderPasteKey').value);
+    const respTokens = parseBulkTokens($('graderPasteResp').value);
+    if (keyTokens.length === 0 && respTokens.length === 0) {
+      showToast('Paste 25 or 75 values first');
+      return;
+    }
+    const meta = GRADER_SUBJ_META.find((m) => m.key === state.mockGraderSubj) || GRADER_SUBJ_META[0];
+    let updatedCount = 0;
+
+    if (keyTokens.length > 0) {
+      if (keyTokens.length !== 25 && keyTokens.length !== 75) {
+        showToast(`Key needs 25 or 75 values (got ${keyTokens.length})`);
+        return;
+      }
+      const start = keyTokens.length === 75 ? 0 : meta.offset;
+      for (let i = 0; i < keyTokens.length; i++) state.mockKey[start + i] = keyTokens[i];
+      updatedCount += keyTokens.length;
+    }
+
+    if (respTokens.length > 0) {
+      if (respTokens.length !== 25 && respTokens.length !== 75) {
+        showToast(`Responses need 25 or 75 values (got ${respTokens.length})`);
+        return;
+      }
+      const start = respTokens.length === 75 ? 0 : meta.offset;
+      for (let i = 0; i < respTokens.length; i++) state.mockResp[start + i] = respTokens[i];
+      updatedCount += respTokens.length;
+    }
+
+    $('graderPasteKey').value = '';
+    $('graderPasteResp').value = '';
+    renderGraderSummary();
+    renderGraderGrid();
+    showToast(`Applied ${updatedCount} entries ✓`);
+  }
+
   function openMockModal(mockObj = null) {
     const isEditExisting = Boolean(mockObj);
     const done = isAttempted(mockObj);
+    const details = (mockObj && mockObj.details && typeof mockObj.details === 'object') ? mockObj.details : {};
+    state.mockExistingDetails = JSON.parse(JSON.stringify(details));
+
     $('mockModalTitle').textContent = isEditExisting
       ? (done ? 'Edit Mock Score' : 'Log Scheduled Mock')
       : 'Add Extra Mock';
     $('mockEditId').value = mockObj ? mockObj.id : '';
     $('mockTitle').value = mockObj ? mockObj.title : '';
     $('mockCategory').value = mockObj ? (mockObj.category || 'Moderate') : 'Moderate';
-    $('mockP99').value = mockObj && mockObj.p99 ? mockObj.p99 : '';
+    $('mockP99').value = mockObj && mockObj.p99 !== null && mockObj.p99 !== undefined ? String(mockObj.p99) : '';
     $('mockType').value = mockObj ? (mockObj.type || 'PYQ Paper') : 'PYQ Paper';
 
     const defaultDate = mockObj && mockObj.isScheduled
@@ -1742,26 +2769,62 @@
       : formatISODate(new Date());
     $('mockDate').value = mockObj && mockObj.date ? mockObj.date : defaultDate;
 
-    $('mockPhysics').value = done ? mockObj.physics : '';
-    $('mockChemistry').value = done ? mockObj.chemistry : '';
-    $('mockMaths').value = done ? mockObj.maths : '';
-    $('mockNegative').value = done && mockObj.negative !== null && mockObj.negative !== undefined ? mockObj.negative : '';
+    $('mockPhysics').value = done && mockObj.physics !== null && mockObj.physics !== undefined ? String(mockObj.physics) : '';
+    $('mockChemistry').value = done && mockObj.chemistry !== null && mockObj.chemistry !== undefined ? String(mockObj.chemistry) : '';
+    $('mockMaths').value = done && mockObj.maths !== null && mockObj.maths !== undefined ? String(mockObj.maths) : '';
+    $('mockNegative').value = done && mockObj.negative !== null && mockObj.negative !== undefined ? String(mockObj.negative) : '';
     $('mockNotes').value = done ? (mockObj.notes || '') : '';
+
+    // Restore C/W/U & 75-Q Key arrays if present
+    state.mockCwu = emptyCwuState();
+    if (details.cwu && typeof details.cwu === 'object') {
+      for (const m of GRADER_SUBJ_META) {
+        const src = details.cwu[m.key];
+        if (src && typeof src === 'object') {
+          state.mockCwu[m.key] = {
+            c: src.c !== null && src.c !== undefined ? String(src.c) : '',
+            w: src.w !== null && src.w !== undefined ? String(src.w) : '',
+            u: src.u !== null && src.u !== undefined ? String(src.u) : '',
+          };
+        }
+      }
+    }
+    state.mockKey = Array(75).fill('');
+    state.mockResp = Array(75).fill('');
+    if (Array.isArray(details.key)) {
+      for (let i = 0; i < Math.min(75, details.key.length); i++) state.mockKey[i] = String(details.key[i] ?? '');
+    }
+    if (Array.isArray(details.responses)) {
+      for (let i = 0; i < Math.min(75, details.responses.length); i++) state.mockResp[i] = String(details.responses[i] ?? '');
+    }
+    state.mockGraderSubj = 'physics';
+    $('graderPasteKey').value = '';
+    $('graderPasteResp').value = '';
+
+    const initialMode = (details.entryMode === 'cwu' || details.entryMode === 'key') ? details.entryMode : 'quick';
+    switchMockMode(initialMode);
     updateMockTotalPreview();
     $('mockModal').hidden = false;
   }
 
   function closeMockModal() {
     $('mockModal').hidden = true;
+    const sheet = document.querySelector('#mockModal .modal-sheet');
+    if (sheet) sheet.classList.remove('wide');
   }
 
   function updateMockTotalPreview() {
-    const p = Number($('mockPhysics').value) || 0;
-    const c = Number($('mockChemistry').value) || 0;
-    const m = Number($('mockMaths').value) || 0;
-    const p99 = Number($('mockP99').value) || 0;
-    const total = p + c + m;
-    $('mockTotalPreview').textContent = p99 > 0 ? `${total} / 300 (99%ile: ${p99})` : `${total} / 300`;
+    const p = parseStrictNumber($('mockPhysics').value) ?? 0;
+    const c = parseStrictNumber($('mockChemistry').value) ?? 0;
+    const m = parseStrictNumber($('mockMaths').value) ?? 0;
+    const p99 = parseStrictNumber($('mockP99').value);
+    const total = Math.trunc(p) + Math.trunc(c) + Math.trunc(m);
+    if (p99 !== null && p99 > 0) {
+      const delta = total - Math.trunc(p99);
+      $('mockTotalPreview').textContent = `${total} / 300 (${delta >= 0 ? `+${delta}` : delta} vs 99%ile)`;
+    } else {
+      $('mockTotalPreview').textContent = `${total} / 300`;
+    }
   }
 
   /* ---------- RENDER: PLAN / STATS TAB ---------- */
@@ -1784,16 +2847,17 @@
       grandDone += st.doneQ;
     }
 
-    const todayNum = getTodayDayNum();
+    const rawToday = getRawDayDiff(new Date(), state.settings.startDate);
+    const todayNum = Math.min(21, Math.max(1, rawToday));
     let streak = 0;
     for (let d = todayNum; d >= 1; d--) {
       if (dayStats(state.days[d]).complete) streak++;
-      else if (d === todayNum) continue;
+      else if (d === todayNum && rawToday === todayNum) continue;
       else break;
     }
 
     const scheduledDone = state.mocks.filter((m) => m.isScheduled && isAttempted(m)).length;
-    const above99 = state.mocks.filter((m) => isAttempted(m) && m.p99 && m.total >= m.p99).length;
+    const above99 = state.mocks.filter((m) => isAttempted(m) && m.p99 && (m.total ?? -999) >= m.p99).length;
     const pyqStats = computePyqGlobalStats();
     const pyqPct = pyqStats.total > 0 ? Math.round((pyqStats.done / pyqStats.total) * 100) : 0;
 
@@ -1882,23 +2946,181 @@
     });
   }
 
+  /* ---------- CBT ENGINE LAUNCHERS ---------- */
+  function renderMdMathForCbt(el, rawText, hasMedia = false, isOption = false) {
+    if (!el) return '';
+    const html = renderRichHtml(rawText, hasMedia, isOption);
+    el.innerHTML = html;
+    renderMathInEl(el);
+    return html;
+  }
+
+  async function ensureQuestionsReadyForCbt() {
+    if (state.pyqLoaded) return true;
+    showToast('Loading 1,220 PYQs for CBT…');
+    await loadQuestions();
+    if (!state.pyqLoaded) {
+      showToast('Could not load questions.json — check connection');
+      return false;
+    }
+    return true;
+  }
+
+  function makeCbtCallbacks(mockObj) {
+    return {
+      renderMdMath: renderMdMathForCbt,
+      renderRichHtml,
+      renderMathInEl,
+      openLightbox,
+      allQuestions: state.pyqQuestions,
+      onSubmit: async (patch) => {
+        if (!patch || typeof patch !== 'object') return;
+        const targetId = (mockObj && mockObj.id) || patch.id || `cbt_${Date.now()}`;
+        const existing = state.mocks.find((x) => x.id === targetId) || mockObj || null;
+        const patchDetails = (patch.details && typeof patch.details === 'object') ? patch.details : {};
+        const prevDetails = (existing && existing.details && typeof existing.details === 'object') ? existing.details : {};
+        const nextDetails = {
+          ...prevDetails,
+          ...patchDetails,
+          entryMode: patchDetails.source === 'omr' ? 'omr' : (patchDetails.entryMode || 'cbt'),
+        };
+        if (patchDetails.cbt && Array.isArray(patchDetails.cbt.key)) {
+          nextDetails.key = [...patchDetails.cbt.key];
+        }
+        if (patchDetails.cbt && Array.isArray(patchDetails.cbt.responses)) {
+          nextDetails.responses = [...patchDetails.cbt.responses];
+        }
+        if (patchDetails.cbt && patchDetails.cbt.summary) {
+          nextDetails.summary = patchDetails.cbt.summary;
+        }
+        const isOmrUnkeyed = patchDetails.source === 'omr' && (patch.total === null || patch.total === undefined);
+        const mergedMock = {
+          ...(existing || {
+            id: targetId,
+            title: patch.title || 'Practice CBT Mock',
+            category: 'Moderate',
+            type: 'Full Test',
+            isScheduled: false,
+            createdAt: new Date().toISOString(),
+          }),
+          id: targetId,
+          date: patch.examDate || patch.date || formatISODate(new Date()),
+          physics: isOmrUnkeyed ? (existing ? existing.physics : null) : patch.physics,
+          chemistry: isOmrUnkeyed ? (existing ? existing.chemistry : null) : patch.chemistry,
+          maths: isOmrUnkeyed ? (existing ? existing.maths : null) : patch.maths,
+          total: isOmrUnkeyed ? (existing ? existing.total : null) : patch.total,
+          negative: isOmrUnkeyed ? (existing ? existing.negative : null) : (patch.negative ?? null),
+          attempted: isOmrUnkeyed ? Boolean(existing && existing.attempted) : true,
+          details: nextDetails,
+        };
+        setSaving(true);
+        const saved = await PlannerDB.saveMock(mergedMock);
+        state.mocks = await PlannerDB.getAllMocks();
+        setSaving(false);
+        bgPush((code) => CloudSync.pushMock(code, saved));
+        if (state.activeTab === 'mocks') renderMocks();
+        if (state.activeTab === 'plan') renderDayMockBanner();
+        if (state.activeTab === 'stats') renderStats();
+        showToast(isOmrUnkeyed ? 'OMR responses saved — paste Official Key to grade' : 'CBT mock saved & synced ✓');
+        return saved;
+      },
+      onExit: (reason, latestMock) => {
+        if (state.activeTab === 'mocks') renderMocks();
+        if (state.activeTab === 'plan') renderDayMockBanner();
+        if (reason === 'open-grader' && latestMock) {
+          const fresh = state.mocks.find((x) => x.id === latestMock.id) || latestMock;
+          openMockModal(fresh);
+          switchMockMode('key');
+        }
+      },
+    };
+  }
+
+  async function launchCbtMock(mockObj, mode = 'cbt') {
+    if (!window.CbtEngine || typeof window.CbtEngine.openLive !== 'function') {
+      showToast('CBT module not ready yet');
+      return;
+    }
+    if (mode === 'cbt') {
+      const ok = await ensureQuestionsReadyForCbt();
+      if (!ok) return;
+    }
+    const cbs = makeCbtCallbacks(mockObj);
+    window.CbtEngine.openLive(mockObj, {
+      mode,
+      allQuestions: state.pyqQuestions,
+      renderMdMath: cbs.renderMdMath,
+      renderRichHtml: cbs.renderRichHtml,
+      renderMathInEl: cbs.renderMathInEl,
+      openLightbox: cbs.openLightbox,
+      onSubmit: cbs.onSubmit,
+      onExit: cbs.onExit,
+    });
+  }
+
+  async function launchCbtReview(mockObj) {
+    if (!window.CbtEngine || typeof window.CbtEngine.openReview !== 'function') {
+      showToast('CBT module not ready yet');
+      return;
+    }
+    const ok = await ensureQuestionsReadyForCbt();
+    if (!ok) return;
+    const cbs = makeCbtCallbacks(mockObj);
+    window.CbtEngine.openReview(mockObj, {
+      allQuestions: state.pyqQuestions,
+      renderMdMath: cbs.renderMdMath,
+      renderRichHtml: cbs.renderRichHtml,
+      renderMathInEl: cbs.renderMathInEl,
+      openLightbox: cbs.openLightbox,
+      onExit: cbs.onExit,
+    });
+  }
+
+  async function launchRandomCbtPractice() {
+    const mockObj = {
+      id: `practice_cbt_${Date.now().toString(36)}`,
+      title: `Practice CBT (${formatShortDate(new Date())})`,
+      category: 'Moderate',
+      type: 'Full Test',
+      p99: 175,
+      isScheduled: false,
+      attempted: false,
+      date: formatISODate(new Date()),
+      physics: null,
+      chemistry: null,
+      maths: null,
+      total: null,
+      negative: null,
+      notes: '75 real PYQs generated from the 1,220 bank',
+      details: {},
+      createdAt: new Date().toISOString(),
+    };
+    await launchCbtMock(mockObj, 'cbt');
+  }
+
   /* ---------- RENDER: DATA TAB ---------- */
   function renderCloudStatusText() {
     const code = state.settings && state.settings.syncCode;
     const connected = CloudSync.isValidCode(code);
     const statusMap = {
       local: 'Not connected',
-      syncing: 'Syncing…',
-      synced: 'Connected & Synced ✓',
+      syncing: 'Saving to cloud…',
+      synced: 'Saved & Synced ✓',
       offline: 'Offline (will auto-sync)',
-      error: 'Sync paused (retrying later)',
+      error: 'Sync error (tap Retry)',
     };
+    const acctEl = $('accountUserLabel');
+    if (acctEl) {
+      acctEl.textContent = state.account
+        ? (state.account.mode === 'code' ? 'Private Sync Code' : state.account.username)
+        : (connected ? 'Sync Code' : 'Not signed in');
+    }
     $('cloudStatusLabel').textContent = connected ? (statusMap[state.cloudStatus] || 'Connected') : 'Not connected';
     $('cloudLastSyncLabel').textContent = state.lastSyncedAt
       ? new Date(state.lastSyncedAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
       : 'Never';
     $('syncConnectedActions').hidden = !connected;
-    $('connectSyncBtn').textContent = connected ? 'Sync Now' : 'Connect & Sync Now';
+    $('connectSyncBtn').textContent = connected ? 'Save & Sync Now' : 'Connect & Sync Now';
   }
 
   async function renderDataTab() {
@@ -1986,7 +3208,7 @@
       state.pyqCurrentId = fallbackNext ? fallbackNext.id : null;
     }
     renderPyqs('auto');
-    renderTodayPyqCard();
+    if (state.activeTab === 'plan') renderTodayPyqCard();
 
     if (nextStatus === 'done') showToast('Marked Done ✓');
     else if (nextStatus === 'review') showToast('Marked for Review ⚑');
@@ -2174,12 +3396,24 @@
       if (document.visibilityState === 'hidden') {
         flushPendingNote();
         flushPendingPyqNum();
+        if (CloudSync.isValidCode(state.settings && state.settings.syncCode) && navigator.onLine !== false) {
+          CloudSync.flushPyqProgress({ keepalive: true }).catch(() => {});
+        }
+      } else if (state.timer.status === 'running') {
+        renderMockTimer();
       }
     });
     window.addEventListener('pagehide', () => {
       flushPendingNote();
       flushPendingPyqNum();
+      if (CloudSync.isValidCode(state.settings && state.settings.syncCode) && navigator.onLine !== false) {
+        CloudSync.flushPyqProgress({ keepalive: true }).catch(() => {});
+      }
     });
+
+    // 3-Hour Mock Timer controls
+    $('mockTimerToggleBtn').addEventListener('click', toggleMockTimer);
+    $('mockTimerResetBtn').addEventListener('click', resetMockTimer);
 
     // Theme toggle
     $('themeToggle').addEventListener('click', async () => {
@@ -2197,33 +3431,188 @@
       if (e.target === $('mockModal')) closeMockModal();
     });
     ['mockPhysics', 'mockChemistry', 'mockMaths', 'mockP99'].forEach((id) => {
-      $(id).addEventListener('input', updateMockTotalPreview);
+      $(id).addEventListener('input', () => {
+        updateMockTotalPreview();
+        if (id === 'mockP99') {
+          if (state.mockEntryMode === 'cwu') updateCwuSummary();
+          if (state.mockEntryMode === 'key') renderGraderSummary();
+        }
+      });
+    });
+
+    document.querySelectorAll('.mock-mode-tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchMockMode(btn.dataset.mockMode));
+    });
+
+    $('cwuApplyBtn').addEventListener('click', () => {
+      const res = calcCwuPaper(state.mockCwu);
+      if (res.hasError) {
+        showToast(res.warnings[0] || 'Fix C/W/U counts first');
+        return;
+      }
+      applyMarksToQuickFields({
+        physics: res.physics,
+        chemistry: res.chemistry,
+        maths: res.maths,
+        neg: res.neg,
+      });
+      switchMockMode('quick');
+      showToast(`Applied ${res.total}/300 (${res.c}C/${res.w}W/${res.u}U) ✓`);
+    });
+
+    document.querySelectorAll('.grader-subj-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.mockGraderSubj = btn.dataset.graderSubj;
+        renderGraderSummary();
+        renderGraderGrid();
+      });
+    });
+
+    $('graderPasteApplyBtn').addEventListener('click', applyGraderPaste);
+    $('graderClearSubjBtn').addEventListener('click', () => {
+      const meta = GRADER_SUBJ_META.find((m) => m.key === state.mockGraderSubj) || GRADER_SUBJ_META[0];
+      if (!confirm(`Clear all 25 official keys & responses for ${meta.label}?`)) return;
+      for (let i = 0; i < 25; i++) {
+        state.mockKey[meta.offset + i] = '';
+        state.mockResp[meta.offset + i] = '';
+      }
+      renderGraderSummary();
+      renderGraderGrid();
+      showToast(`Cleared ${meta.label}`);
+    });
+
+    $('graderApplyBtn').addEventListener('click', () => {
+      const { summary } = grade75Paper(state.mockKey, state.mockResp);
+      applyMarksToQuickFields(summary);
+      switchMockMode('quick');
+      showToast(`Applied ${summary.total}/300 (${summary.c}C/${summary.w}W/${summary.u}U) ✓`);
     });
 
     $('mockForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const title = $('mockTitle').value.trim();
+      const examDate = $('mockDate').value.trim();
+      if (!title) {
+        showToast('Enter a test name');
+        $('mockTitle').focus();
+        return;
+      }
+      if (!examDate) {
+        showToast('Select exam date');
+        $('mockDate').focus();
+        return;
+      }
+
       const editId = $('mockEditId').value;
       const existing = editId ? state.mocks.find((m) => m.id === editId) : null;
-      const physics = parseInt($('mockPhysics').value, 10) || 0;
-      const chemistry = parseInt($('mockChemistry').value, 10) || 0;
-      const maths = parseInt($('mockMaths').value, 10) || 0;
-      const negRaw = $('mockNegative').value.trim();
       const p99Raw = $('mockP99').value.trim();
+      const p99Parsed = p99Raw === '' ? null : parseStrictNumber(p99Raw);
+      if (p99Raw !== '' && (p99Parsed === null || p99Parsed < 50 || p99Parsed > 300)) {
+        showToast('99%ile marks must be between 50 and 300');
+        $('mockP99').focus();
+        return;
+      }
+
+      let physics = 0;
+      let chemistry = 0;
+      let maths = 0;
+      let negative = null;
+      const nextDetails = { ...(state.mockExistingDetails || {}) };
+
+      if (state.mockEntryMode === 'cwu') {
+        const res = calcCwuPaper(state.mockCwu);
+        if (res.hasError) {
+          showToast(res.warnings[0] || 'Fix C/W/U counts first');
+          return;
+        }
+        physics = res.physics.score;
+        chemistry = res.chemistry.score;
+        maths = res.maths.score;
+        negative = res.neg;
+        nextDetails.entryMode = 'cwu';
+        nextDetails.cwu = {
+          physics: { c: res.physics.c, w: res.physics.w, u: res.physics.u },
+          chemistry: { c: res.chemistry.c, w: res.chemistry.w, u: res.chemistry.u },
+          maths: { c: res.maths.c, w: res.maths.w, u: res.maths.u },
+        };
+        nextDetails.summary = {
+          physics: { c: res.physics.c, w: res.physics.w, u: res.physics.u, bonus: 0, neg: res.physics.neg, score: res.physics.score, acc: res.physics.acc },
+          chemistry: { c: res.chemistry.c, w: res.chemistry.w, u: res.chemistry.u, bonus: 0, neg: res.chemistry.neg, score: res.chemistry.score, acc: res.chemistry.acc },
+          maths: { c: res.maths.c, w: res.maths.w, u: res.maths.u, bonus: 0, neg: res.maths.neg, score: res.maths.score, acc: res.maths.acc },
+          total: res.total, c: res.c, w: res.w, u: res.u, bonus: 0, neg: res.neg, acc: res.acc,
+        };
+      } else if (state.mockEntryMode === 'key') {
+        const { summary } = grade75Paper(state.mockKey, state.mockResp);
+        physics = summary.physics.score;
+        chemistry = summary.chemistry.score;
+        maths = summary.maths.score;
+        negative = summary.neg;
+        nextDetails.entryMode = 'key';
+        nextDetails.key = [...state.mockKey];
+        nextDetails.responses = [...state.mockResp];
+        nextDetails.summary = summary;
+      } else {
+        const pVal = parseStrictNumber($('mockPhysics').value);
+        const cVal = parseStrictNumber($('mockChemistry').value);
+        const mVal = parseStrictNumber($('mockMaths').value);
+        if (pVal === null || cVal === null || mVal === null) {
+          showToast('Enter P, C, M scores (−25 to 100)');
+          return;
+        }
+        if (!Number.isInteger(pVal) || !Number.isInteger(cVal) || !Number.isInteger(mVal)
+          || pVal < -25 || pVal > 100 || cVal < -25 || cVal > 100 || mVal < -25 || mVal > 100) {
+          showToast('Each subject must be an integer from −25 to 100');
+          return;
+        }
+        physics = pVal;
+        chemistry = cVal;
+        maths = mVal;
+        const negRaw = $('mockNegative').value.trim();
+        if (negRaw !== '') {
+          const nVal = parseStrictNumber(negRaw);
+          if (nVal === null || !Number.isInteger(nVal) || nVal < 0 || nVal > 75) {
+            showToast('Negative marks must be 0 to 75');
+            $('mockNegative').focus();
+            return;
+          }
+          negative = nVal;
+        } else {
+          negative = null;
+        }
+        // Keep previously graded details if user opened an existing mock just to edit notes/score
+        if (!nextDetails.entryMode) nextDetails.entryMode = 'quick';
+        if (hasAnyCwuInput(state.mockCwu) && !nextDetails.cwu) {
+          const res = calcCwuPaper(state.mockCwu);
+          if (!res.hasError) {
+            nextDetails.cwu = {
+              physics: { c: res.physics.c, w: res.physics.w, u: res.physics.u },
+              chemistry: { c: res.chemistry.c, w: res.chemistry.w, u: res.chemistry.u },
+              maths: { c: res.maths.c, w: res.maths.w, u: res.maths.u },
+            };
+          }
+        }
+        if ((hasAnyArrayContent(state.mockKey) || hasAnyArrayContent(state.mockResp)) && !nextDetails.key) {
+          nextDetails.key = [...state.mockKey];
+          nextDetails.responses = [...state.mockResp];
+        }
+      }
+
       const mockObj = {
         ...(existing || {}),
         id: editId || `mock_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        title: $('mockTitle').value.trim() || 'Mock Test',
+        title,
         category: $('mockCategory').value,
-        p99: p99Raw === '' ? null : parseInt(p99Raw, 10),
+        p99: p99Parsed === null ? null : Math.trunc(p99Parsed),
         type: $('mockType').value,
-        date: $('mockDate').value,
+        date: examDate,
         physics,
         chemistry,
         maths,
         total: physics + chemistry + maths,
         attempted: true,
-        negative: negRaw === '' ? null : parseInt(negRaw, 10),
+        negative,
         notes: $('mockNotes').value.trim(),
+        details: nextDetails,
         createdAt: existing ? existing.createdAt : new Date().toISOString(),
       };
       setSaving(true);
@@ -2233,7 +3622,8 @@
       bgPush((code) => CloudSync.pushMock(code, savedMock));
       closeMockModal();
       if (state.activeTab === 'mocks') renderMocks();
-      else renderPlan();
+      else if (state.activeTab === 'plan') renderDayMockBanner();
+      else if (state.activeTab === 'stats') renderStats();
       showToast(existing && isAttempted(existing) ? 'Mock updated ✓' : 'Mock score saved ✓');
     });
 
@@ -2254,6 +3644,36 @@
       showToast('Settings saved ✓');
     });
 
+    // Startup Auth Gate events
+    document.querySelectorAll('.auth-tab').forEach((btn) => {
+      btn.addEventListener('click', () => setAuthModeUI(btn.dataset.authMode));
+    });
+    $('authToggleLegacyBtn').addEventListener('click', () => {
+      setAuthModeUI(state.authMode === 'code' ? 'login' : 'code');
+    });
+    $('authPassToggleBtn').addEventListener('click', () => {
+      const inp = $('authPassword');
+      const showing = inp.type === 'text';
+      inp.type = showing ? 'password' : 'text';
+      $('authPassToggleBtn').textContent = showing ? 'Show' : 'Hide';
+      $('authPassToggleBtn').setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
+    });
+    $('authForm').addEventListener('submit', handleAuthSubmit);
+
+    // Header Live Save Pill -> immediate flush + sync
+    $('saveStatusPill').addEventListener('click', async () => {
+      if (!CloudSync.isValidCode(state.settings && state.settings.syncCode)) {
+        showToast('Not signed in');
+        return;
+      }
+      await flushAllBeforeSync();
+      const res = await runCloudSync('merge', false);
+      if (res) showToast('All progress saved & synced ✓');
+    });
+
+    // Random 75-Q CBT button in Mocks tab
+    $('practiceRandomCbtBtn').addEventListener('click', launchRandomCbtPractice);
+
     // Cloud Sync controls
     $('genSyncCodeBtn').addEventListener('click', () => {
       $('syncCodeInput').value = CloudSync.generateSyncCode();
@@ -2261,19 +3681,43 @@
     });
 
     $('connectSyncBtn').addEventListener('click', async () => {
-      const code = $('syncCodeInput').value.trim();
+      const code = state.settings && state.settings.syncCode;
       if (!CloudSync.isValidCode(code)) {
-        showToast('Enter at least 8 characters');
-        $('syncCodeInput').focus();
-        return;
+        const typed = $('syncCodeInput').value.trim();
+        if (!CloudSync.isValidCode(typed)) {
+          showToast('Enter at least 8 characters');
+          return;
+        }
+        state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: typed });
+        state.account = { username: 'Sync Code', syncCode: typed, createdAt: new Date().toISOString(), mode: 'code' };
+        persistAccount(state.account);
       }
-      state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: code });
+      await flushAllBeforeSync();
       renderCloudStatusText();
       const res = await runCloudSync('merge', false);
       if (res) {
         showToast(res.pulledRemote ? 'Synced with Supabase ✓' : 'Cloud backup initialized ✓');
       }
     });
+
+    const applyCodeBtn = $('applySyncCodeBtn');
+    if (applyCodeBtn) {
+      applyCodeBtn.addEventListener('click', async () => {
+        const code = $('syncCodeInput').value.trim();
+        if (!CloudSync.isValidCode(code)) {
+          showToast('Enter at least 8 characters');
+          $('syncCodeInput').focus();
+          return;
+        }
+        await flushAllBeforeSync();
+        state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: code });
+        state.account = { username: 'Sync Code', syncCode: code, createdAt: new Date().toISOString(), mode: 'code' };
+        persistAccount(state.account);
+        renderCloudStatusText();
+        const res = await runCloudSync('merge', false);
+        if (res) showToast('Switched & synced code ✓');
+      });
+    }
 
     $('copySyncCodeBtn').addEventListener('click', async () => {
       const code = state.settings.syncCode;
@@ -2283,19 +3727,32 @@
         showToast('Sync code copied ✓');
       } catch (_) {
         $('syncCodeInput').select();
-        showToast('Long-press code to copy');
+        showToast('Open Manage Sync Code to copy');
       }
     });
 
     $('disconnectSyncBtn').addEventListener('click', async () => {
-      if (!confirm('Disconnect cloud sync on this device? Your local progress stays safe, and cloud data stays in Supabase.')) return;
+      const hasUnsaved = state.pendingSyncOps > 0 || state.cloudStatus === 'error' || !navigator.onLine;
+      const msg = hasUnsaved
+        ? 'You may have unsynced/offline changes! Log out anyway? (Sync when online to keep everything backed up.)'
+        : 'Log out on this device? All progress is saved in Supabase — log in again with the same username & password anytime.';
+      if (!confirm(msg)) return;
+      if (navigator.onLine && CloudSync.isValidCode(state.settings && state.settings.syncCode)) {
+        await flushAllBeforeSync();
+        await runCloudSync('merge', true);
+      }
+      persistAccount(null);
+      state.account = null;
       state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: '' });
       state.cloudStatus = 'local';
       state.lastSyncedAt = null;
       $('syncCodeInput').value = '';
+      $('authPassword').value = '';
+      $('authConfirmPassword').value = '';
       refreshCloudBadge();
       renderCloudStatusText();
-      showToast('Disconnected (local only)');
+      showAuthGate('login');
+      showToast('Logged out safely');
     });
 
     window.addEventListener('online', () => {
@@ -2376,10 +3833,15 @@
       await PlannerDB.resetAll();
       state.settings = await PlannerDB.getSettings();
       if (CloudSync.isValidCode(code) && !wipeCloud) {
+        persistAccount(null);
+        state.account = null;
         state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: '' });
         state.cloudStatus = 'local';
+        showAuthGate('login');
       } else if (wipeCloud) {
         state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: code });
+        await CloudSync.pushSettings(code, state.settings);
+        await Promise.all((await PlannerDB.getAllMocks()).map((m) => CloudSync.pushMock(code, m)));
       }
       state.days = await PlannerDB.getAllDays();
       state.mocks = await PlannerDB.getAllMocks();
@@ -2415,23 +3877,47 @@
   }
 
   async function boot() {
+    // Start non-blocking fetch in parallel with IndexedDB initialization
+    questionsPrefetch = fetch('./data/questions.json').catch(() => null);
+    loadMockTimer();
+
     const info = await PlannerDB.init();
     state.engine = info.engine;
-    state.settings = await PlannerDB.getSettings();
-    state.days = await PlannerDB.getAllDays();
-    state.mocks = await PlannerDB.getAllMocks();
-    state.pyqProgress = await PlannerDB.getAllPyqProgress();
-    state.selectedDay = getTodayDayNum();
-
+    await reloadLocalState();
     applyTheme(state.settings.theme);
     bindEvents();
-    refreshCloudBadge();
-    renderPlan();
     registerSW();
-    // Kick off non-blocking PYQ load immediately so Today card & PYQs tab populate smoothly
-    loadQuestions();
-    if (CloudSync.isValidCode(state.settings.syncCode)) {
-      runCloudSync('merge', true);
+
+    // Check existing account session; support legacy syncCode auto-migration to session
+    let stored = readStoredAccount();
+    if (!stored && CloudSync.isValidCode(state.settings.syncCode)) {
+      stored = {
+        username: 'Sync Code',
+        syncCode: state.settings.syncCode,
+        createdAt: new Date().toISOString(),
+        mode: 'code',
+      };
+      persistAccount(stored);
+    }
+
+    if (stored) {
+      state.account = stored;
+      if (state.settings.syncCode !== stored.syncCode) {
+        state.settings = await PlannerDB.saveSettings({ ...state.settings, syncCode: stored.syncCode, preserveUpdatedAt: true });
+      }
+      hideAuthGate();
+      state.cloudStatus = navigator.onLine ? 'syncing' : 'offline';
+      refreshCloudBadge();
+      renderPlan();
+      setTimeout(() => { loadQuestions(); }, 0);
+      if (navigator.onLine) {
+        runCloudSync('merge', true);
+      }
+    } else {
+      // Locked behind #authGate until user logs in or creates account
+      showAuthGate('login');
+      renderPlan();
+      setTimeout(() => { loadQuestions(); }, 0);
     }
   }
 

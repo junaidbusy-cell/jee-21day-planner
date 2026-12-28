@@ -1,10 +1,12 @@
-const CACHE_NAME = 'jee-21day-planner-v5';
+const CACHE_NAME = 'jee-21day-planner-v7';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
+  './cbt.css',
   './db.js',
   './sync.js',
+  './cbt.js',
   './app.js',
   './manifest.webmanifest',
   './icon.svg',

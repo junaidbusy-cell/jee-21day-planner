@@ -14,9 +14,65 @@
   <link rel="apple-touch-icon" href="./icon-192.png" />
   <link rel="stylesheet" href="./vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./cbt.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Full-Screen Startup Account Gate (Log In / Create Account before any edits) -->
+  <div class="auth-gate" id="authGate" role="dialog" aria-modal="true" aria-labelledby="authGateTitle">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark auth-mark" aria-hidden="true">21</div>
+        <div>
+          <h1 class="auth-title" id="authGateTitle">JEE 21-Day Planner</h1>
+          <p class="auth-subtitle">31 Dec 2026 → 20 Jan 2027 • 1,220 PYQs • 9 CBT Mocks</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist" aria-label="Account action">
+        <button type="button" class="auth-tab active" data-auth-mode="login" role="tab" aria-selected="true">Log In</button>
+        <button type="button" class="auth-tab" data-auth-mode="create" role="tab" aria-selected="false">Create Account</button>
+      </div>
+
+      <form id="authForm" class="auth-form" novalidate>
+        <div id="authUserFields">
+          <div class="field">
+            <label for="authUsername">Username or Email</label>
+            <input type="text" id="authUsername" class="text-input" placeholder="e.g., rohan-jee27" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" />
+          </div>
+          <div class="field">
+            <label for="authPassword">Password (min 8 chars)</label>
+            <div class="auth-pass-wrap">
+              <input type="password" id="authPassword" class="text-input" placeholder="Enter your password" autocomplete="current-password" minlength="8" />
+              <button type="button" class="auth-pass-toggle" id="authPassToggleBtn" aria-label="Show password">Show</button>
+            </div>
+          </div>
+          <div class="field" id="authConfirmWrap" hidden>
+            <label for="authConfirmPassword">Confirm Password</label>
+            <input type="password" id="authConfirmPassword" class="text-input" placeholder="Re-enter your password" autocomplete="new-password" minlength="8" />
+          </div>
+        </div>
+
+        <div id="authCodeFields" hidden>
+          <div class="field">
+            <label for="authLegacyCode">Private Sync Code</label>
+            <input type="text" id="authLegacyCode" class="text-input" placeholder="e.g., jee27-abcd-efgh-jk23" autocomplete="off" autocapitalize="none" spellcheck="false" />
+          </div>
+        </div>
+
+        <div class="auth-error" id="authError" role="alert" hidden></div>
+
+        <button type="submit" class="btn btn-primary btn-block auth-submit-btn" id="authSubmitBtn">Log In &amp; Sync</button>
+
+        <p class="auth-note" id="authNote">Your password never leaves this device — PBKDF2-SHA256 derives an encrypted sync key for Supabase.</p>
+      </form>
+
+      <div class="auth-alt-row">
+        <button type="button" class="auth-alt-link" id="authToggleLegacyBtn">Have a Private Sync Code?</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell" id="appShell" inert>
     <!-- Top App Bar -->
     <header class="topbar">
       <div class="topbar-left">
@@ -27,10 +83,10 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <span class="save-badge" id="saveBadge" title="All data saved on this device">
+        <button class="save-badge save-status-pill" id="saveStatusPill" type="button" title="Tap to save & sync now">
           <span class="save-dot"></span>
-          <span id="saveBadgeText">Saved</span>
-        </span>
+          <span id="saveBadgeText">Saved ✓</span>
+        </button>
         <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle dark mode" title="Toggle theme">
           <svg id="themeIcon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
@@ -54,65 +110,71 @@
 
         <div class="day-strip" id="dayStrip" aria-label="Days in selected week"></div>
 
-        <!-- Active Day Card -->
-        <article class="card day-hero" id="dayCard">
-          <div class="day-hero-top">
-            <div>
-              <div class="day-kicker" id="dayKicker">Week 1 • Day 1 of 21</div>
-              <h2 class="day-heading" id="dayDateHeading">Mon, 28 Dec 2026</h2>
-            </div>
-            <div class="day-ring-wrap">
-              <svg class="mini-ring" viewBox="0 0 48 48" aria-hidden="true">
-                <circle class="mini-ring-bg" cx="24" cy="24" r="19"></circle>
-                <circle class="mini-ring-fg" id="dayRingFg" cx="24" cy="24" r="19" stroke-dasharray="119.38" stroke-dashoffset="119.38"></circle>
-              </svg>
-              <span class="mini-ring-text" id="dayRingText">0/3</span>
-            </div>
+        <div class="plan-layout">
+          <div class="plan-col-main">
+            <!-- Active Day Card -->
+            <article class="card day-hero" id="dayCard">
+              <div class="day-hero-top">
+                <div>
+                  <div class="day-kicker" id="dayKicker">Week 1 • Day 1 of 21</div>
+                  <h2 class="day-heading" id="dayDateHeading">Thu, 31 Dec 2026</h2>
+                </div>
+                <div class="day-ring-wrap">
+                  <svg class="mini-ring" viewBox="0 0 48 48" aria-hidden="true">
+                    <circle class="mini-ring-bg" cx="24" cy="24" r="19"></circle>
+                    <circle class="mini-ring-fg" id="dayRingFg" cx="24" cy="24" r="19" stroke-dasharray="119.38" stroke-dashoffset="119.38"></circle>
+                  </svg>
+                  <span class="mini-ring-text" id="dayRingText">0/3</span>
+                </div>
+              </div>
+              <div class="day-total-bar">
+                <div class="bar-track">
+                  <div class="bar-fill bar-fill-total" id="dayTotalFill" style="width:0%"></div>
+                </div>
+                <div class="bar-meta">
+                  <span id="dayTotalCount">0 / 209 UPO questions</span>
+                  <span id="dayTotalPct">0%</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Scheduled Mock Banner (shown only on mock days) -->
+            <div id="dayMockBanner"></div>
+
+            <!-- Today's Selected PYQs Quick-Launch Card -->
+            <article class="card pyq-launch-card" id="todayPyqCard" aria-label="Today's Selected PYQs">
+              <div class="pyq-launch-head">
+                <h3 class="pyq-launch-title">Today's Selected PYQs</h3>
+                <span class="pyq-launch-meta" id="todayPyqTotal">Loading…</span>
+              </div>
+              <div class="pyq-launch-grid" id="todayPyqGrid"></div>
+            </article>
           </div>
-          <div class="day-total-bar">
-            <div class="bar-track">
-              <div class="bar-fill bar-fill-total" id="dayTotalFill" style="width:0%"></div>
-            </div>
-            <div class="bar-meta">
-              <span id="dayTotalCount">0 / 209 UPO questions</span>
-              <span id="dayTotalPct">0%</span>
-            </div>
+
+          <div class="plan-col-side">
+            <!-- Subject Checklist Cards -->
+            <div class="checklist-stack" id="subjectStack"></div>
+
+            <!-- Optional Extra Tasks for the Day -->
+            <article class="card extras-card">
+              <div class="extras-header">
+                <h3 class="section-label">Extra Tasks (optional)</h3>
+                <span class="muted-small" id="extrasCount">0</span>
+              </div>
+              <ul class="extras-list" id="extrasList"></ul>
+              <form class="inline-add-form" id="addExtraForm">
+                <input type="text" id="extraInput" class="text-input" placeholder="Add task (e.g., Revise Ray Optics)" maxlength="100" />
+                <button type="submit" class="btn btn-secondary">Add</button>
+              </form>
+            </article>
+
+            <!-- Daily Notes -->
+            <article class="card notes-card">
+              <label for="dayNoteInput" class="section-label">Daily Notes &amp; Mistakes</label>
+              <textarea id="dayNoteInput" class="textarea-input" rows="3" placeholder="Weak concepts, silly mistakes, formulas to revisit..."></textarea>
+            </article>
           </div>
-        </article>
-
-        <!-- Scheduled Mock Banner (shown only on mock days) -->
-        <div id="dayMockBanner"></div>
-
-        <!-- Today's Selected PYQs Quick-Launch Card -->
-        <article class="card pyq-launch-card" id="todayPyqCard" aria-label="Today's Selected PYQs">
-          <div class="pyq-launch-head">
-            <h3 class="pyq-launch-title">Today's Selected PYQs</h3>
-            <span class="pyq-launch-meta" id="todayPyqTotal">Loading…</span>
-          </div>
-          <div class="pyq-launch-grid" id="todayPyqGrid"></div>
-        </article>
-
-        <!-- Subject Checklist Cards -->
-        <div class="checklist-stack" id="subjectStack"></div>
-
-        <!-- Optional Extra Tasks for the Day -->
-        <article class="card extras-card">
-          <div class="extras-header">
-            <h3 class="section-label">Extra Tasks (optional)</h3>
-            <span class="muted-small" id="extrasCount">0</span>
-          </div>
-          <ul class="extras-list" id="extrasList"></ul>
-          <form class="inline-add-form" id="addExtraForm">
-            <input type="text" id="extraInput" class="text-input" placeholder="Add task (e.g., Revise Ray Optics)" maxlength="100" />
-            <button type="submit" class="btn btn-secondary">Add</button>
-          </form>
-        </article>
-
-        <!-- Daily Notes -->
-        <article class="card notes-card">
-          <label for="dayNoteInput" class="section-label">Daily Notes &amp; Mistakes</label>
-          <textarea id="dayNoteInput" class="textarea-input" rows="3" placeholder="Weak concepts, silly mistakes, formulas to revisit..."></textarea>
-        </article>
+        </div>
 
         <!-- Prev / Next Day Navigation -->
         <div class="day-nav-row">
@@ -166,45 +228,67 @@
             <h2 class="panel-title">Mock Tests (9 Plan)</h2>
             <p class="panel-sub">3/week • Easy (2) • Mod (3) • Hard (2) • Critical (2)</p>
           </div>
-          <button class="btn btn-primary" id="openMockModalBtn" type="button">+ Extra Mock</button>
-        </div>
-
-        <div class="mock-filter-row" id="mockFilterRow" role="tablist" aria-label="Filter mocks">
-          <button class="filter-pill active" data-filter="all" type="button">All</button>
-          <button class="filter-pill" data-filter="Easy" type="button">Easy</button>
-          <button class="filter-pill" data-filter="Moderate" type="button">Moderate</button>
-          <button class="filter-pill" data-filter="Hard" type="button">Hard</button>
-          <button class="filter-pill" data-filter="Critical Thinking" type="button">Critical</button>
-        </div>
-
-        <div class="kpi-grid kpi-grid-4">
-          <div class="kpi-card">
-            <span class="kpi-label">Attempts</span>
-            <strong class="kpi-value" id="mockCount">0</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">Best</span>
-            <strong class="kpi-value" id="mockBest">—</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">Average</span>
-            <strong class="kpi-value" id="mockAvg">—</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">Latest</span>
-            <strong class="kpi-value" id="mockLatest">—</strong>
+          <div class="mocks-head-actions">
+            <button class="btn btn-secondary" id="practiceRandomCbtBtn" type="button">Random 75-Q CBT</button>
+            <button class="btn btn-primary" id="openMockModalBtn" type="button">+ Extra Mock</button>
           </div>
         </div>
 
-        <article class="card chart-card" id="mockChartCard">
-          <div class="card-header-row">
-            <h3 class="section-label">Score Trend (/300)</h3>
-            <span class="muted-small" id="chartHint">Log mocks to plot</span>
-          </div>
-          <div id="mockChartWrap" class="chart-wrap"></div>
-        </article>
+        <div class="mocks-layout">
+          <div class="mocks-overview">
+            <!-- Compact 3-Hour JEE Main Mock Timer -->
+            <article class="card mock-timer-card" id="mockTimerCard" aria-label="JEE Main 3-Hour Mock Timer">
+              <div class="mock-timer-head">
+                <div class="mock-timer-meta">
+                  <span class="mock-timer-kicker">JEE Main CBT Timer</span>
+                  <span class="mock-timer-status" id="mockTimerStatus">3h 00m • Ready</span>
+                </div>
+                <strong class="mock-timer-display" id="mockTimerDisplay" aria-live="off">03:00:00</strong>
+              </div>
+              <div class="mock-timer-actions">
+                <button type="button" class="btn btn-primary" id="mockTimerToggleBtn">Start</button>
+                <button type="button" class="btn btn-secondary" id="mockTimerResetBtn">Reset</button>
+              </div>
+            </article>
 
-        <div class="mock-list" id="mockList"></div>
+            <div class="mock-filter-row" id="mockFilterRow" role="tablist" aria-label="Filter mocks">
+              <button class="filter-pill active" data-filter="all" type="button">All</button>
+              <button class="filter-pill" data-filter="Easy" type="button">Easy</button>
+              <button class="filter-pill" data-filter="Moderate" type="button">Moderate</button>
+              <button class="filter-pill" data-filter="Hard" type="button">Hard</button>
+              <button class="filter-pill" data-filter="Critical Thinking" type="button">Critical</button>
+            </div>
+
+            <div class="kpi-grid kpi-grid-4">
+              <div class="kpi-card">
+                <span class="kpi-label">Attempts</span>
+                <strong class="kpi-value" id="mockCount">0</strong>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Best</span>
+                <strong class="kpi-value" id="mockBest">—</strong>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Average</span>
+                <strong class="kpi-value" id="mockAvg">—</strong>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Latest</span>
+                <strong class="kpi-value" id="mockLatest">—</strong>
+              </div>
+            </div>
+
+            <article class="card chart-card" id="mockChartCard">
+              <div class="card-header-row">
+                <h3 class="section-label">Score Trend (/300)</h3>
+                <span class="muted-small" id="chartHint">Log mocks to plot</span>
+              </div>
+              <div id="mockChartWrap" class="chart-wrap"></div>
+            </article>
+          </div>
+
+          <div class="mock-list" id="mockList"></div>
+        </div>
       </section>
 
       <!-- TAB 4: PLAN & PROGRESS (21-Day Stats) -->
@@ -212,81 +296,87 @@
         <div class="section-top-row">
           <div>
             <h2 class="panel-title">21-Day Plan &amp; Stats</h2>
-            <p class="panel-sub" id="statsRangeLabel">Dec 28 → Jan 17</p>
+            <p class="panel-sub" id="statsRangeLabel">31 Dec → 20 Jan</p>
           </div>
         </div>
 
-        <article class="card stats-hero">
-          <div class="big-ring-wrap">
-            <svg class="big-ring" viewBox="0 0 120 120" aria-hidden="true">
-              <circle class="big-ring-bg" cx="60" cy="60" r="50"></circle>
-              <circle class="big-ring-fg" id="overallRingFg" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"></circle>
-            </svg>
-            <div class="big-ring-center">
-              <strong id="overallPct">0%</strong>
-              <span>Done</span>
-            </div>
-          </div>
-          <div class="stats-hero-info">
-            <div class="stat-line"><span class="muted-small">UPO Solved</span><strong id="overallQs">0 / 4,389</strong></div>
-            <div class="stat-line"><span class="muted-small">PYQs Done</span><strong id="overallPyqs">0 / 1,220</strong></div>
-            <div class="stat-line"><span class="muted-small">Marked Review</span><strong id="overallPyqReview">0</strong></div>
-            <div class="stat-line"><span class="muted-small">Days Fully Done</span><strong id="overallDays">0 / 21</strong></div>
-            <div class="stat-line"><span class="muted-small">Current Streak</span><strong id="overallStreak">0 days</strong></div>
-            <div class="stat-line"><span class="muted-small">Mocks Logged</span><strong id="overallMocks">0</strong></div>
-          </div>
-        </article>
+        <div class="stats-layout">
+          <div class="stats-col-main">
+            <article class="card stats-hero">
+              <div class="big-ring-wrap">
+                <svg class="big-ring" viewBox="0 0 120 120" aria-hidden="true">
+                  <circle class="big-ring-bg" cx="60" cy="60" r="50"></circle>
+                  <circle class="big-ring-fg" id="overallRingFg" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"></circle>
+                </svg>
+                <div class="big-ring-center">
+                  <strong id="overallPct">0%</strong>
+                  <span>Done</span>
+                </div>
+              </div>
+              <div class="stats-hero-info">
+                <div class="stat-line"><span class="muted-small">UPO Solved</span><strong id="overallQs">0 / 4,389</strong></div>
+                <div class="stat-line"><span class="muted-small">PYQs Done</span><strong id="overallPyqs">0 / 1,220</strong></div>
+                <div class="stat-line"><span class="muted-small">Marked Review</span><strong id="overallPyqReview">0</strong></div>
+                <div class="stat-line"><span class="muted-small">Days Fully Done</span><strong id="overallDays">0 / 21</strong></div>
+                <div class="stat-line"><span class="muted-small">Current Streak</span><strong id="overallStreak">0 days</strong></div>
+                <div class="stat-line"><span class="muted-small">Mocks Logged</span><strong id="overallMocks">0</strong></div>
+              </div>
+            </article>
 
-        <article class="card">
-          <div class="card-header-row">
-            <h3 class="section-label">Selected PYQs (1,220)</h3>
-            <button type="button" class="today-pill" id="statsOpenReviewBtn" style="min-height:30px;padding:0 10px;font-size:12px">Review Queue</button>
-          </div>
-          <div class="pyq-stats-kpis">
-            <div class="pyq-stats-kpi done">
-              <span>Done</span>
-              <strong id="statsPyqDoneCount">0 / 1,220</strong>
-            </div>
-            <div class="pyq-stats-kpi review">
-              <span>Review</span>
-              <strong id="statsPyqRevCount">0</strong>
-            </div>
-            <div class="pyq-stats-kpi">
-              <span>Progress</span>
-              <strong id="statsPyqPct">0%</strong>
-            </div>
-          </div>
-          <div class="subject-stats-list" id="pyqSubjectStatsList"></div>
-        </article>
+            <article class="card">
+              <div class="card-header-row">
+                <h3 class="section-label">Selected PYQs (1,220)</h3>
+                <button type="button" class="today-pill" id="statsOpenReviewBtn" style="min-height:30px;padding:0 10px;font-size:12px">Review Queue</button>
+              </div>
+              <div class="pyq-stats-kpis">
+                <div class="pyq-stats-kpi done">
+                  <span>Done</span>
+                  <strong id="statsPyqDoneCount">0 / 1,220</strong>
+                </div>
+                <div class="pyq-stats-kpi review">
+                  <span>Review</span>
+                  <strong id="statsPyqRevCount">0</strong>
+                </div>
+                <div class="pyq-stats-kpi">
+                  <span>Progress</span>
+                  <strong id="statsPyqPct">0%</strong>
+                </div>
+              </div>
+              <div class="subject-stats-list" id="pyqSubjectStatsList"></div>
+            </article>
 
-        <article class="card">
-          <h3 class="section-label">Subject Breakdown (21 Days)</h3>
-          <div class="subject-stats-list" id="subjectStatsList"></div>
-        </article>
+            <article class="card">
+              <h3 class="section-label">Subject Breakdown (21 Days)</h3>
+              <div class="subject-stats-list" id="subjectStatsList"></div>
+            </article>
+          </div>
 
-        <article class="card">
-          <div class="card-header-row">
-            <h3 class="section-label">Weekly Breakdown</h3>
-          </div>
-          <div class="week-stats-list" id="weekStatsList"></div>
-        </article>
+          <div class="stats-col-side">
+            <article class="card">
+              <div class="card-header-row">
+                <h3 class="section-label">Weekly Breakdown</h3>
+              </div>
+              <div class="week-stats-list" id="weekStatsList"></div>
+            </article>
 
-        <article class="card">
-          <div class="card-header-row">
-            <h3 class="section-label">21-Day Heatmap</h3>
-            <span class="muted-small">Tap a day to open</span>
+            <article class="card">
+              <div class="card-header-row">
+                <h3 class="section-label">21-Day Heatmap</h3>
+                <span class="muted-small">Tap a day to open</span>
+              </div>
+              <div class="heatmap-grid" id="heatmapGrid"></div>
+              <div class="heatmap-legend">
+                <span><i class="swatch s0"></i>0%</span>
+                <span><i class="swatch s1"></i>1–49%</span>
+                <span><i class="swatch s2"></i>50–99%</span>
+                <span><i class="swatch s3"></i>100%</span>
+              </div>
+            </article>
           </div>
-          <div class="heatmap-grid" id="heatmapGrid"></div>
-          <div class="heatmap-legend">
-            <span><i class="swatch s0"></i>0%</span>
-            <span><i class="swatch s1"></i>1–49%</span>
-            <span><i class="swatch s2"></i>50–99%</span>
-            <span><i class="swatch s3"></i>100%</span>
-          </div>
-        </article>
+        </div>
       </section>
 
-      <!-- TAB 4: DATA & SETTINGS -->
+      <!-- TAB 5: DATA & SETTINGS -->
       <section class="tab-panel" id="tab-data" aria-label="Settings and Backup">
         <div class="section-top-row">
           <div>
@@ -295,84 +385,91 @@
           </div>
         </div>
 
-        <article class="card">
-          <h3 class="section-label">Planner Settings</h3>
-          <form id="settingsForm" class="settings-form">
-            <div class="field">
-              <label for="startDateInput">Day 1 Start Date</label>
-              <input type="date" id="startDateInput" class="text-input" required />
-            </div>
-            <div class="field-row-3">
+        <div class="data-grid">
+          <article class="card">
+            <h3 class="section-label">Planner Settings</h3>
+            <form id="settingsForm" class="settings-form">
               <div class="field">
-                <label for="targetPhysics">Physics / day</label>
-                <input type="number" id="targetPhysics" class="text-input" min="1" max="300" required />
+                <label for="startDateInput">Day 1 Start Date</label>
+                <input type="date" id="startDateInput" class="text-input" required />
               </div>
-              <div class="field">
-                <label for="targetChemistry">Chem / day</label>
-                <input type="number" id="targetChemistry" class="text-input" min="1" max="300" required />
+              <div class="field-row-3">
+                <div class="field">
+                  <label for="targetPhysics">Physics / day</label>
+                  <input type="number" id="targetPhysics" class="text-input" min="1" max="300" required />
+                </div>
+                <div class="field">
+                  <label for="targetChemistry">Chem / day</label>
+                  <input type="number" id="targetChemistry" class="text-input" min="1" max="300" required />
+                </div>
+                <div class="field">
+                  <label for="targetMaths">Maths / day</label>
+                  <input type="number" id="targetMaths" class="text-input" min="1" max="300" required />
+                </div>
               </div>
-              <div class="field">
-                <label for="targetMaths">Maths / day</label>
-                <input type="number" id="targetMaths" class="text-input" min="1" max="300" required />
+              <button type="submit" class="btn btn-primary btn-block">Save Settings</button>
+            </form>
+          </article>
+
+          <article class="card account-card" id="accountCard">
+            <h3 class="section-label">Account &amp; Live Cloud Sync</h3>
+            <div class="storage-info">
+              <div class="stat-line"><span class="muted-small">Signed In As</span><strong id="accountUserLabel">Not signed in</strong></div>
+              <div class="stat-line"><span class="muted-small">Cloud Status</span><strong id="cloudStatusLabel">Not connected</strong></div>
+              <div class="stat-line"><span class="muted-small">Last Synced</span><strong id="cloudLastSyncLabel">Never</strong></div>
+            </div>
+            <div class="btn-stack" style="margin-bottom:10px">
+              <button type="button" class="btn btn-primary btn-block" id="connectSyncBtn">Save &amp; Sync Now</button>
+              <div class="field-row-2" id="syncConnectedActions" hidden>
+                <button type="button" class="btn btn-secondary" id="copySyncCodeBtn">Copy Sync Code</button>
+                <button type="button" class="btn btn-danger-outline" id="disconnectSyncBtn">Log Out</button>
               </div>
             </div>
-            <button type="submit" class="btn btn-primary btn-block">Save Settings</button>
-          </form>
-        </article>
+            <details class="account-code-details">
+              <summary>Switch / Manage Private Sync Code</summary>
+              <div class="field" style="margin-top:8px">
+                <label for="syncCodeInput">Private Sync Code (min 8 chars)</label>
+                <div class="inline-add-form">
+                  <input type="text" id="syncCodeInput" class="text-input" placeholder="e.g., jee27-abcd-efgh-jk23" autocomplete="off" spellcheck="false" />
+                  <button type="button" class="btn btn-secondary" id="genSyncCodeBtn">New</button>
+                </div>
+                <button type="button" class="btn btn-secondary btn-block" id="applySyncCodeBtn" style="margin-top:8px">Connect Sync Code</button>
+              </div>
+            </details>
+            <p class="helper-note">Every tickmark, note, mock score, CBT exam, and PYQ status auto-saves to Supabase via SHA-256 RLS. Save your username &amp; password (no email reset).</p>
+          </article>
 
-        <article class="card">
-          <h3 class="section-label">Supabase Cloud Sync (Free)</h3>
-          <div class="storage-info">
-            <div class="stat-line"><span class="muted-small">Cloud Status</span><strong id="cloudStatusLabel">Not connected</strong></div>
-            <div class="stat-line"><span class="muted-small">Last Synced</span><strong id="cloudLastSyncLabel">Never</strong></div>
-          </div>
-          <div class="field" style="margin-bottom:10px">
-            <label for="syncCodeInput">Private Sync Code (min 8 chars)</label>
-            <div class="inline-add-form">
-              <input type="text" id="syncCodeInput" class="text-input" placeholder="e.g., jee27-abcd-efgh-jk23" autocomplete="off" spellcheck="false" />
-              <button type="button" class="btn btn-secondary" id="genSyncCodeBtn">New</button>
+          <article class="card">
+            <h3 class="section-label">On-Device Database Status</h3>
+            <div class="storage-info">
+              <div class="stat-line"><span class="muted-small">Engine</span><strong id="storageEngine">Checking...</strong></div>
+              <div class="stat-line"><span class="muted-small">PYQs Done</span><strong id="dataPyqsDone">0 / 1,220</strong></div>
+              <div class="stat-line"><span class="muted-small">Marked for Review</span><strong id="dataPyqsReview">0</strong></div>
+              <div class="stat-line"><span class="muted-small">Persistence</span><strong id="storagePersist">Checking...</strong></div>
+              <div class="stat-line"><span class="muted-small">Last Backup</span><strong id="lastBackupLabel">Never</strong></div>
             </div>
-          </div>
-          <div class="btn-stack">
-            <button type="button" class="btn btn-primary btn-block" id="connectSyncBtn">Connect &amp; Sync Now</button>
-            <div class="field-row-2" id="syncConnectedActions" hidden>
-              <button type="button" class="btn btn-secondary" id="copySyncCodeBtn">Copy Code</button>
-              <button type="button" class="btn btn-danger-outline" id="disconnectSyncBtn">Disconnect</button>
+            <button type="button" class="btn btn-secondary btn-block" id="requestPersistBtn">Lock Persistent Storage</button>
+            <p class="helper-note">Data stays inside this browser on this device. Clearing Chrome site data or uninstalling Chrome deletes it — export a backup once a week.</p>
+          </article>
+
+          <article class="card">
+            <h3 class="section-label">Backup &amp; Restore</h3>
+            <div class="btn-stack">
+              <button type="button" class="btn btn-primary btn-block" id="exportBtn">Export JSON Backup</button>
+              <label class="btn btn-secondary btn-block file-btn" for="importInput">
+                Import JSON Backup
+                <input type="file" id="importInput" accept="application/json,.json" hidden />
+              </label>
+              <button type="button" class="btn btn-danger-outline btn-block" id="resetBtn">Reset All Data</button>
             </div>
-          </div>
-          <p class="helper-note">Keep this code private. Enter the exact same code on any other phone or laptop to sync all checklists and mock scores automatically via Supabase (free tier, protected by SHA-256 RLS).</p>
-        </article>
+          </article>
 
-        <article class="card">
-          <h3 class="section-label">On-Device Database Status</h3>
-          <div class="storage-info">
-            <div class="stat-line"><span class="muted-small">Engine</span><strong id="storageEngine">Checking...</strong></div>
-            <div class="stat-line"><span class="muted-small">PYQs Done</span><strong id="dataPyqsDone">0 / 1,220</strong></div>
-            <div class="stat-line"><span class="muted-small">Marked for Review</span><strong id="dataPyqsReview">0</strong></div>
-            <div class="stat-line"><span class="muted-small">Persistence</span><strong id="storagePersist">Checking...</strong></div>
-            <div class="stat-line"><span class="muted-small">Last Backup</span><strong id="lastBackupLabel">Never</strong></div>
-          </div>
-          <button type="button" class="btn btn-secondary btn-block" id="requestPersistBtn">Lock Persistent Storage</button>
-          <p class="helper-note">Data stays inside this browser on this device. Clearing Chrome site data or uninstalling Chrome deletes it — export a backup once a week.</p>
-        </article>
-
-        <article class="card">
-          <h3 class="section-label">Backup &amp; Restore</h3>
-          <div class="btn-stack">
-            <button type="button" class="btn btn-primary btn-block" id="exportBtn">Export JSON Backup</button>
-            <label class="btn btn-secondary btn-block file-btn" for="importInput">
-              Import JSON Backup
-              <input type="file" id="importInput" accept="application/json,.json" hidden />
-            </label>
-            <button type="button" class="btn btn-danger-outline btn-block" id="resetBtn">Reset All Data</button>
-          </div>
-        </article>
-
-        <article class="card install-card" id="installCard" hidden>
-          <h3 class="section-label">Install on Phone</h3>
-          <p class="helper-note">Install this planner on your Android home screen for instant offline access.</p>
-          <button type="button" class="btn btn-primary btn-block" id="installAppBtn">Add to Home Screen</button>
-        </article>
+          <article class="card install-card" id="installCard" hidden>
+            <h3 class="section-label">Install on Phone</h3>
+            <p class="helper-note">Install this planner on your Android home screen for instant offline access.</p>
+            <button type="button" class="btn btn-primary btn-block" id="installAppBtn">Add to Home Screen</button>
+          </article>
+        </div>
       </section>
     </main>
 
@@ -417,7 +514,7 @@
         <h3 id="mockModalTitle">Log Mock Test</h3>
         <button class="icon-btn" type="button" id="closeMockModalBtn" aria-label="Close">✕</button>
       </div>
-      <form id="mockForm" class="settings-form">
+      <form id="mockForm" class="settings-form" novalidate>
         <input type="hidden" id="mockEditId" />
         <div class="field">
           <label for="mockTitle">Test Name</label>
@@ -452,28 +549,85 @@
             <input type="date" id="mockDate" class="text-input" required />
           </div>
         </div>
-        <div class="field-row-3">
-          <div class="field">
-            <label for="mockPhysics">Physics (/100)</label>
-            <input type="number" id="mockPhysics" class="text-input" min="-25" max="100" required placeholder="0" />
+
+        <!-- 3-Mode Entry Switcher (Quick / C-W-U / 75-Q Answer Key Grader) -->
+        <div class="mock-mode-tabs" role="tablist" aria-label="Mock score entry mode">
+          <button type="button" class="mock-mode-tab active" data-mock-mode="quick" role="tab" aria-selected="true">Quick Score</button>
+          <button type="button" class="mock-mode-tab" data-mock-mode="cwu" role="tab" aria-selected="false">C / W / U</button>
+          <button type="button" class="mock-mode-tab" data-mock-mode="key" role="tab" aria-selected="false">75-Q Key</button>
+        </div>
+
+        <!-- MODE 1: QUICK SCORE -->
+        <div class="mock-mode-panel" id="mockPanelQuick" role="tabpanel">
+          <div class="field-row-3">
+            <div class="field">
+              <label for="mockPhysics">Physics (/100)</label>
+              <input type="number" id="mockPhysics" class="text-input" min="-25" max="100" step="1" inputmode="numeric" placeholder="0" />
+            </div>
+            <div class="field">
+              <label for="mockChemistry">Chem (/100)</label>
+              <input type="number" id="mockChemistry" class="text-input" min="-25" max="100" step="1" inputmode="numeric" placeholder="0" />
+            </div>
+            <div class="field">
+              <label for="mockMaths">Maths (/100)</label>
+              <input type="number" id="mockMaths" class="text-input" min="-25" max="100" step="1" inputmode="numeric" placeholder="0" />
+            </div>
+          </div>
+          <div class="mock-total-preview">
+            <span>Calculated Total</span>
+            <strong id="mockTotalPreview">0 / 300</strong>
           </div>
           <div class="field">
-            <label for="mockChemistry">Chem (/100)</label>
-            <input type="number" id="mockChemistry" class="text-input" min="-25" max="100" required placeholder="0" />
-          </div>
-          <div class="field">
-            <label for="mockMaths">Maths (/100)</label>
-            <input type="number" id="mockMaths" class="text-input" min="-25" max="100" required placeholder="0" />
+            <label for="mockNegative">Negative Marks Lost (optional)</label>
+            <input type="number" id="mockNegative" class="text-input" min="0" max="75" step="1" inputmode="numeric" placeholder="e.g., 12 (12 wrong Qs = −12)" />
           </div>
         </div>
-        <div class="mock-total-preview">
-          <span>Calculated Total</span>
-          <strong id="mockTotalPreview">0 / 300</strong>
+
+        <!-- MODE 2: C / W / U CALCULATOR -->
+        <div class="mock-mode-panel" id="mockPanelCwu" role="tabpanel" hidden>
+          <p class="mock-info-note">JEE Main format: <strong>25 Qs/subject</strong> (20 MCQ + 5 Num). Correct <strong>+4</strong>, Wrong <strong>−1</strong>, Unattempted <strong>0</strong>. Marks range −25 to 100.</p>
+          <div class="cwu-grid" id="cwuGrid"></div>
+          <div class="cwu-warn" id="cwuWarn" hidden></div>
+          <div class="cwu-summary" id="cwuSummary"></div>
+          <button type="button" class="btn btn-secondary btn-block" id="cwuApplyBtn">Apply to Score</button>
         </div>
-        <div class="field">
-          <label for="mockNegative">Wrong Questions (optional)</label>
-          <input type="number" id="mockNegative" class="text-input" min="0" max="75" placeholder="e.g., 12" />
+
+        <!-- MODE 3: 75-Q ANSWER KEY GRADER -->
+        <div class="mock-mode-panel" id="mockPanelKey" role="tabpanel" hidden>
+          <p class="mock-info-note">Blank tracker until you enter or paste the official key &amp; your responses (zero fabricated keys). <strong>+4 / −1 / 0</strong> • <strong>BONUS/DROP = +4</strong>.</p>
+          <div class="grader-subj-tabs" id="graderSubjTabs" role="tablist" aria-label="Select subject in 75-Q grader">
+            <button type="button" class="grader-subj-tab phy active" data-grader-subj="physics" role="tab" aria-selected="true">Physics (Q1–25)</button>
+            <button type="button" class="grader-subj-tab chem" data-grader-subj="chemistry" role="tab" aria-selected="false">Chem (Q26–50)</button>
+            <button type="button" class="grader-subj-tab math" data-grader-subj="maths" role="tab" aria-selected="false">Maths (Q51–75)</button>
+          </div>
+          <div class="grader-summary" id="graderSummary"></div>
+          <details class="grader-paste-box">
+            <summary>Bulk Paste Key / Responses (25 or 75 values)</summary>
+            <div class="grader-paste-body">
+              <div class="field">
+                <label for="graderPasteKey">Official Key (comma / space / newline; <code>1-4</code>, <code>BONUS</code>, <code>DROP</code>, numbers, or <code>-</code> blank)</label>
+                <textarea id="graderPasteKey" class="textarea-input" rows="2" placeholder="e.g., 1 3 2 4 ... (25 for active subject or 75 for all 3)"></textarea>
+              </div>
+              <div class="field">
+                <label for="graderPasteResp">Your Responses (same separator; <code>-</code> or blank = unattempted)</label>
+                <textarea id="graderPasteResp" class="textarea-input" rows="2" placeholder="e.g., 1 - 2 3 ... (25 for active subject or 75 for all 3)"></textarea>
+              </div>
+              <div class="grader-paste-actions">
+                <button type="button" class="btn btn-primary" id="graderPasteApplyBtn">Apply Paste</button>
+                <button type="button" class="btn btn-danger-outline" id="graderClearSubjBtn">Clear Subject</button>
+              </div>
+            </div>
+          </details>
+          <div class="grader-grid-head" aria-hidden="true">
+            <span>Q#</span>
+            <span>Official Key</span>
+            <span>Your Resp</span>
+            <span>Marks</span>
+          </div>
+          <div class="grader-grid" id="graderGrid"></div>
+          <button type="button" class="btn btn-secondary btn-block" id="graderApplyBtn">Apply Graded Score</button>
         </div>
+
         <div class="field">
           <label for="mockNotes">Mistakes &amp; Takeaways (optional)</label>
           <textarea id="mockNotes" class="textarea-input" rows="2" placeholder="Silly mistakes, time sinks, chapters to revise..."></textarea>
@@ -499,10 +653,13 @@
     </div>
     <div class="lightbox-stage" id="lightboxStage">
       <div class="lightbox-img-wrap">
-        <img id="lightboxImg" src="" alt="Zoomed question diagram" />
+        <img id="lightboxImg" src="" alt="Zoomed question diagram" decoding="async" />
       </div>
     </div>
   </div>
+
+  <!-- Full-screen Live NTA JEE Main CBT Mock Exam Overlay -->
+  <div id="cbtOverlay" class="cbt-overlay" hidden></div>
 
   <!-- Toast -->
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -511,6 +668,7 @@
   <script defer src="./vendor/katex/contrib/auto-render.min.js"></script>
   <script defer src="./db.js"></script>
   <script defer src="./sync.js"></script>
+  <script defer src="./cbt.js"></script>
   <script defer src="./app.js"></script>
 </body>
 </html>

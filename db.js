@@ -9,13 +9,15 @@
   const PYQ_NOTES_MAX = 2000;
 
   const DEFAULT_SETTINGS = {
-    startDate: '2026-12-28',
+    startDate: '2026-12-31',
     targets: { physics: 73, chemistry: 60, maths: 76 },
     theme: 'light',
     lastBackupAt: null,
     syncCode: '',
-    updatedAt: '2026-12-28T00:00:00.000Z',
+    updatedAt: '2026-12-31T00:00:00.000Z',
   };
+  const LEGACY_START_DATE = '2026-12-28';
+  const LEGACY_DEFAULT_UPDATED_AT = '2026-12-28T00:00:00.000Z';
 
   // Pre-seeded 9-mock schedule (3 mocks per week: Tue/Thu/Sun -> D2,4,7 | D9,11,14 | D16,18,21)
   const SCHEDULED_MOCKS = [
@@ -124,6 +126,57 @@
   let useFallback = false;
   let fallbackState = null;
 
+  function sanitizeDetails(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
+    try {
+      return JSON.parse(JSON.stringify(val));
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function toNullableInt(val) {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  }
+
+  function normalizeMock(m, preserveUpdatedAt = false) {
+    const physics = toNullableInt(m && m.physics);
+    const chemistry = toNullableInt(m && m.chemistry);
+    const maths = toNullableInt(m && m.maths);
+    let total = toNullableInt(m && m.total);
+    if (total === null && (physics !== null || chemistry !== null || maths !== null)) {
+      total = (physics ?? 0) + (chemistry ?? 0) + (maths ?? 0);
+    }
+    const isScheduled = Boolean(m && m.isScheduled);
+    const attempted = isScheduled ? Boolean(m && m.attempted) : (Boolean(m && m.attempted) || total !== null);
+    return {
+      ...(m || {}),
+      id: String((m && m.id) || `mock_${Date.now()}`),
+      title: (m && typeof m.title === 'string' && m.title.trim()) ? m.title : 'Mock Test',
+      category: (m && m.category) || 'Moderate',
+      type: (m && m.type) || 'PYQ Paper',
+      p99: toNullableInt(m && m.p99),
+      scheduledDay: toNullableInt(m && m.scheduledDay),
+      week: toNullableInt(m && m.week),
+      slot: toNullableInt(m && m.slot),
+      isScheduled,
+      attempted,
+      date: (m && typeof m.date === 'string') ? m.date : '',
+      physics,
+      chemistry,
+      maths,
+      total,
+      negative: toNullableInt(m && m.negative),
+      notes: (m && typeof m.notes === 'string') ? m.notes : '',
+      tagNote: (m && typeof m.tagNote === 'string') ? m.tagNote : '',
+      details: sanitizeDetails(m && m.details),
+      createdAt: (m && m.createdAt) || new Date().toISOString(),
+      updatedAt: preserveUpdatedAt ? ((m && m.updatedAt) || new Date().toISOString()) : new Date().toISOString(),
+    };
+  }
+
   function makeScheduledRecord(spec) {
     return {
       ...spec,
@@ -136,8 +189,9 @@
       total: null,
       negative: null,
       notes: '',
-      createdAt: `2026-12-28T00:00:0${spec.slot}.000Z`,
-      updatedAt: '2026-12-28T00:00:00.000Z',
+      details: {},
+      createdAt: `2026-12-31T00:00:0${spec.slot}.000Z`,
+      updatedAt: '2026-12-31T00:00:00.000Z',
     };
   }
 
@@ -232,7 +286,7 @@
       maths: { done: 0, checked: false },
       extras: [],
       note: '',
-      updatedAt: '2026-12-28T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:00.000Z',
     };
   }
 
@@ -279,7 +333,7 @@
       const row = await txOp('meta', 'readonly', (s) => s.get('settings'));
       saved = row ? row.value : null;
     }
-    return {
+    const merged = {
       ...DEFAULT_SETTINGS,
       ...(saved || {}),
       targets: {
@@ -287,6 +341,13 @@
         ...((saved && saved.targets) || {}),
       },
     };
+    // Migrate untouched legacy 2026-12-28 default cleanly without altering custom user dates
+    if (merged.startDate === LEGACY_START_DATE && merged.updatedAt === LEGACY_DEFAULT_UPDATED_AT) {
+      merged.startDate = DEFAULT_SETTINGS.startDate;
+      merged.updatedAt = DEFAULT_SETTINGS.updatedAt;
+      await saveSettings({ ...merged, preserveUpdatedAt: true });
+    }
+    return merged;
   }
 
   async function saveSettings(settings) {
@@ -357,8 +418,9 @@
     } else {
       rows = (await txOp('mocks', 'readonly', (s) => s.getAll())) || [];
     }
+    const normalized = rows.filter((m) => m && m.id).map((m) => normalizeMock(m, true));
     // Sort: scheduled mocks ordered by scheduledDay ascending, then custom mocks newest first
-    return rows.sort((a, b) => {
+    return normalized.sort((a, b) => {
       if (a.isScheduled && b.isScheduled) return (a.scheduledDay || 0) - (b.scheduledDay || 0);
       if (a.isScheduled) return -1;
       if (b.isScheduled) return 1;
@@ -367,10 +429,7 @@
   }
 
   async function saveMock(mock, preserveUpdatedAt = false) {
-    const rec = {
-      ...mock,
-      updatedAt: preserveUpdatedAt ? (mock.updatedAt || new Date().toISOString()) : new Date().toISOString(),
-    };
+    const rec = normalizeMock(mock, preserveUpdatedAt);
     if (useFallback) {
       fallbackState.mocks[rec.id] = rec;
       persistFallback();
@@ -533,38 +592,50 @@
     if (!payload || typeof payload !== 'object') {
       throw new Error('Invalid backup JSON');
     }
-    if (payload.settings) {
-      await saveSettings(payload.settings);
+    if (payload.settings && typeof payload.settings === 'object') {
+      await saveSettings({ ...payload.settings, preserveUpdatedAt: true });
     }
     if (Array.isArray(payload.days)) {
+      const normalizedDays = payload.days
+        .filter((d) => d && Number(d.day) >= 1 && Number(d.day) <= 21)
+        .map((d) => {
+          const dayNum = Number(d.day);
+          const base = makeEmptyDay(dayNum);
+          return {
+            ...base,
+            ...d,
+            day: dayNum,
+            physics: { done: Math.max(0, Number(d.physics && d.physics.done) || 0), checked: Boolean(d.physics && d.physics.checked) },
+            chemistry: { done: Math.max(0, Number(d.chemistry && d.chemistry.done) || 0), checked: Boolean(d.chemistry && d.chemistry.checked) },
+            maths: { done: Math.max(0, Number(d.maths && d.maths.done) || 0), checked: Boolean(d.maths && d.maths.checked) },
+            extras: Array.isArray(d.extras) ? d.extras : [],
+            note: typeof d.note === 'string' ? d.note : '',
+            updatedAt: d.updatedAt || new Date().toISOString(),
+          };
+        });
       if (useFallback) {
         fallbackState.days = {};
-        for (const d of payload.days) {
-          if (d && d.day >= 1 && d.day <= 21) fallbackState.days[d.day] = d;
-        }
+        for (const d of normalizedDays) fallbackState.days[d.day] = d;
         persistFallback();
       } else {
         await txOp('days', 'readwrite', (s) => {
           s.clear();
-          for (const d of payload.days) {
-            if (d && d.day >= 1 && d.day <= 21) s.put(d);
-          }
+          for (const d of normalizedDays) s.put(d);
         });
       }
     }
     if (Array.isArray(payload.mocks)) {
+      const normalizedMocks = payload.mocks
+        .filter((m) => m && m.id)
+        .map((m) => normalizeMock(m, true));
       if (useFallback) {
         fallbackState.mocks = {};
-        for (const m of payload.mocks) {
-          if (m && m.id) fallbackState.mocks[m.id] = m;
-        }
+        for (const m of normalizedMocks) fallbackState.mocks[m.id] = m;
         persistFallback();
       } else {
         await txOp('mocks', 'readwrite', (s) => {
           s.clear();
-          for (const m of payload.mocks) {
-            if (m && m.id) s.put(m);
-          }
+          for (const m of normalizedMocks) s.put(m);
         });
       }
     }
@@ -632,6 +703,8 @@
     DEFAULT_SETTINGS,
     SCHEDULED_MOCKS,
     makeEmptyDay,
+    sanitizeDetails,
+    normalizeMock,
     init,
     getSettings,
     saveSettings,

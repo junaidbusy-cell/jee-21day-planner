@@ -73,10 +73,69 @@
   }
 
   /* ---- Row mappers (local camelCase <-> Postgres snake_case) ---- */
+  const PBKDF2_ITERATIONS = 100000;
+
+  function normalizeUsername(username) {
+    return String(username || '').trim().toLowerCase().replace(/\s+/g, '');
+  }
+
+  async function deriveAccountSyncCode(username, password) {
+    const cleanUser = normalizeUsername(username);
+    const cleanPass = String(password ?? '');
+    if (cleanUser.length < 3) {
+      throw new Error('Username must be at least 3 characters');
+    }
+    if (cleanPass.length < 8) {
+      throw new Error('Password must be at least 8 characters');
+    }
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(cleanPass),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveBits']
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: enc.encode(`jee-21day-v1:${cleanUser}`),
+        iterations: PBKDF2_ITERATIONS,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      192 // 24 bytes -> 48 hex chars
+    );
+    const hex = Array.from(new Uint8Array(bits))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `acct-${hex}`;
+  }
+
+  async function checkAccountExists(syncCode) {
+    if (!isValidCode(syncCode)) return false;
+    const cleanCode = String(syncCode).trim();
+    const [rSettings, rDays, rMocks, rPyqRows] = await Promise.all([
+      rest('GET', '/planner_settings?select=sync_id&limit=1', cleanCode),
+      rest('GET', '/planner_days?select=day&limit=1', cleanCode),
+      rest('GET', '/planner_mocks?select=id&limit=1', cleanCode),
+      rest('GET', '/planner_pyq_progress?select=question_id&limit=1', cleanCode).catch((err) => {
+        if (isMissingPyqTableError(err)) return [];
+        throw err;
+      }),
+    ]);
+    return Boolean(
+      (Array.isArray(rSettings) && rSettings.length > 0)
+      || (Array.isArray(rDays) && rDays.length > 0)
+      || (Array.isArray(rMocks) && rMocks.length > 0)
+      || (Array.isArray(rPyqRows) && rPyqRows.length > 0)
+    );
+  }
+
   function toRemoteSettings(syncId, s) {
     return {
       sync_id: syncId,
-      start_date: s.startDate || '2026-12-28',
+      start_date: s.startDate || '2026-12-31',
       targets: s.targets || { physics: 73, chemistry: 60, maths: 76 },
       theme: s.theme === 'dark' ? 'dark' : 'light',
       updated_at: s.updatedAt || new Date().toISOString(),
@@ -85,7 +144,7 @@
 
   function fromRemoteSettings(r, localSyncCode, lastBackupAt) {
     return {
-      startDate: r.start_date || '2026-12-28',
+      startDate: r.start_date || '2026-12-31',
       targets: {
         physics: Math.max(1, parseInt(r.targets && r.targets.physics, 10) || 73),
         chemistry: Math.max(1, parseInt(r.targets && r.targets.chemistry, 10) || 60),
@@ -123,6 +182,15 @@
     };
   }
 
+  function sanitizeDetails(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
+    try {
+      return JSON.parse(JSON.stringify(val));
+    } catch (_) {
+      return {};
+    }
+  }
+
   function toRemoteMock(syncId, m) {
     return {
       sync_id: syncId,
@@ -144,6 +212,7 @@
       negative: m.negative ?? null,
       notes: m.notes || '',
       tag_note: m.tagNote || '',
+      details: sanitizeDetails(m.details),
       created_at: m.createdAt || new Date().toISOString(),
       updated_at: m.updatedAt || new Date().toISOString(),
     };
@@ -155,20 +224,21 @@
       title: r.title,
       category: r.category,
       type: r.type,
-      p99: r.p99,
-      scheduledDay: r.scheduled_day,
-      week: r.week,
-      slot: r.slot,
+      p99: r.p99 ?? null,
+      scheduledDay: r.scheduled_day ?? null,
+      week: r.week ?? null,
+      slot: r.slot ?? null,
       isScheduled: Boolean(r.is_scheduled),
       attempted: Boolean(r.attempted),
       date: r.exam_date || '',
-      physics: r.physics,
-      chemistry: r.chemistry,
-      maths: r.maths,
-      total: r.total,
-      negative: r.negative,
+      physics: r.physics ?? null,
+      chemistry: r.chemistry ?? null,
+      maths: r.maths ?? null,
+      total: r.total ?? null,
+      negative: r.negative ?? null,
       notes: r.notes || '',
       tagNote: r.tag_note || '',
+      details: sanitizeDetails(r.details),
       createdAt: r.created_at || new Date().toISOString(),
       updatedAt: r.updated_at || new Date().toISOString(),
     };
@@ -590,6 +660,9 @@
     PYQ_BATCH_SIZE,
     isValidCode,
     generateSyncCode,
+    normalizeUsername,
+    deriveAccountSyncCode,
+    checkAccountExists,
     pushSettings,
     pushDay,
     pushMock,
